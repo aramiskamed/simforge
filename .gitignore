@@ -6,5 +6,7 @@ coverage/
 .env.local
 .chronicle/.last_fail.json
 .chronicle/snapshots/
+tools/anatomy-pipeline/.venv/
+tools/anatomy-pipeline/atlas_cache/
 *.tsbuildinfo
 *.log

@@ -18,6 +18,24 @@ import type {
   SyntheticPhantom,
   Vec3,
 } from "@simforge/sim-core-ts";
+import {
+  DEFAULT_ANATOMY_CONFIG,
+  DEFAULT_ANATOMY_LAYERS,
+  DEFAULT_CLIPPING_CONFIG,
+  MniAnatomyAtlasMesh,
+  type AnatomyConfig,
+  type MniAnatomyLayerVisibility,
+  type MniClippingConfig,
+} from "@/components/MniAnatomyAtlasMesh";
+
+export {
+  DEFAULT_ANATOMY_CONFIG,
+  DEFAULT_ANATOMY_LAYERS,
+  DEFAULT_CLIPPING_CONFIG,
+  type AnatomyConfig,
+  type MniAnatomyLayerVisibility,
+  type MniClippingConfig,
+};
 
 export type CameraPreset = "anterior" | "lateral" | "superior" | "corridor";
 export type SimulationMode = "deterministic" | "stochastic";
@@ -39,6 +57,7 @@ export interface NeuroViewport3DProps {
   showLabels?: boolean;
   brainShiftVector?: Vec3;
   brainShiftMeanMm?: number;
+  anatomyConfig?: AnatomyConfig;
 }
 
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
@@ -62,18 +81,18 @@ function computeCameraPose(
   switch (preset) {
     case "anterior":
       return {
-        position: new THREE.Vector3(24 * lateralSign, 52, 222),
-        target: new THREE.Vector3(0, 14, 0),
+        position: new THREE.Vector3(32 * lateralSign, 48, 268),
+        target: new THREE.Vector3(0, 6, -14),
       };
     case "lateral":
       return {
-        position: new THREE.Vector3(222 * lateralSign, 44, 34),
-        target: new THREE.Vector3(0, 12, 0),
+        position: new THREE.Vector3(286 * lateralSign, 36, 18),
+        target: new THREE.Vector3(0, 6, -14),
       };
     case "superior":
       return {
-        position: new THREE.Vector3(0, 238, 36),
-        target: new THREE.Vector3(0, 8, 0),
+        position: new THREE.Vector3(0, 290, 24),
+        target: new THREE.Vector3(0, 6, -14),
       };
     case "corridor": {
       const corridorDir = entryVec.clone().sub(targetVec).normalize();
@@ -86,8 +105,8 @@ function computeCameraPose(
       const mid = entryVec.clone().lerp(targetVec, 0.48);
       const offset = corridorDir
         .clone()
-        .multiplyScalar(145)
-        .add(sideAxis.multiplyScalar(82 * lateralSign))
+        .multiplyScalar(150)
+        .add(sideAxis.multiplyScalar(86 * lateralSign))
         .add(new THREE.Vector3(0, 32, 0));
       return {
         position: mid.clone().add(offset),
@@ -206,10 +225,12 @@ function AvoidanceStructureMesh({
   structure,
   collisionProb,
   showLabel,
+  showGeometry = true,
 }: {
   structure: AvoidanceStructure;
   collisionProb: number;
   showLabel: boolean;
+  showGeometry?: boolean;
 }) {
   const baseColor = CATEGORY_COLORS[structure.category] ?? structure.color;
   const isImpacted = collisionProb > 0.01;
@@ -288,16 +309,18 @@ function AvoidanceStructureMesh({
       position={transform.position}
       quaternion={transform.quaternion}
     >
-      <mesh>
-        {structure.shape === "sphere" ? (
-          <sphereGeometry args={[structure.radiusMm, 24, 18]} />
-        ) : (
-          <capsuleGeometry
-            args={[structure.radiusMm, transform.length, 10, 20]}
-          />
-        )}
-        <meshStandardMaterial {...materialProps} />
-      </mesh>
+      {showGeometry && (
+        <mesh>
+          {structure.shape === "sphere" ? (
+            <sphereGeometry args={[structure.radiusMm, 24, 18]} />
+          ) : (
+            <capsuleGeometry
+              args={[structure.radiusMm, transform.length, 10, 20]}
+            />
+          )}
+          <meshStandardMaterial {...materialProps} />
+        </mesh>
+      )}
 
       {showLabel && (
         <Html
@@ -658,8 +681,8 @@ function CameraControllerAndSnapshot({
   const { camera, gl, scene } = useThree();
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const animatingRef = useRef(false);
-  const desiredPosRef = useRef(new THREE.Vector3(24, 52, 222));
-  const desiredTargetRef = useRef(new THREE.Vector3(0, 14, 0));
+  const desiredPosRef = useRef(new THREE.Vector3(26, 44, 212));
+  const desiredTargetRef = useRef(new THREE.Vector3(0, 10, -14));
 
   useEffect(() => {
     snapshotFnRef.current = () => {
@@ -738,10 +761,14 @@ export const NeuroViewport3D = forwardRef<
     showLabels = false,
     brainShiftVector = [0, -1, 0],
     brainShiftMeanMm = 5,
+    anatomyConfig,
   },
   ref,
 ) {
   const snapshotFnRef = useRef<(() => string | null) | null>(null);
+  const resolvedAnatomy = anatomyConfig ?? DEFAULT_ANATOMY_CONFIG;
+  const showParametric =
+    resolvedAnatomy.showParametricOverlay || !resolvedAnatomy.showMniAtlas;
 
   useImperativeHandle(
     ref,
@@ -757,54 +784,79 @@ export const NeuroViewport3D = forwardRef<
     <div className="relative h-full w-full select-none bg-[radial-gradient(ellipse_at_center,_#0f172a_0%,_#050914_70%)]">
       <Canvas
         dpr={[1, 2]}
-        camera={{ position: [24, 52, 222], fov: 38, near: 1, far: 1500 }}
+        camera={{ position: [26, 44, 212], fov: 38, near: 1, far: 1500 }}
         gl={{
           preserveDrawingBuffer: true,
           antialias: true,
           alpha: false,
           powerPreference: "high-performance",
+          localClippingEnabled: true,
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 1.08,
+        }}
+        onCreated={({ gl }) => {
+          gl.localClippingEnabled = true;
         }}
       >
         <color attach="background" args={["#050914"]} />
-        <fog attach="fog" args={["#050914", 360, 760]} />
+        <fog attach="fog" args={["#050914", 380, 780]} />
 
-        {/* Crisp offline scientific studio lighting (zero external HDR CDN fetches) */}
-        <ambientLight intensity={0.48} color="#dbeafe" />
-        <hemisphereLight args={["#e0f2fe", "#0f172a", 0.65]} />
+        {/* Studio 3-point anatomical lighting (zero external HDR CDN fetches) */}
+        <ambientLight intensity={0.34} color="#e2e8f0" />
+        <hemisphereLight args={["#f0f9ff", "#1e293b", 0.72]} />
+        {/* Warm key light sculpting gyri, sulci, Sylvian fissure, and cerebellum */}
         <directionalLight
-          position={[140, 210, 160]}
-          intensity={1.35}
-          color="#f8fafc"
+          position={[150, 210, 175]}
+          intensity={1.75}
+          color="#fff4e6"
         />
+        {/* Cool rim light separating cortical contour and dural venous sinuses */}
         <directionalLight
-          position={[-160, 80, -120]}
-          intensity={0.65}
-          color="#38bdf8"
+          position={[-175, 95, -165]}
+          intensity={0.95}
+          color="#7dd3fc"
+        />
+        {/* Subtle bottom fill illuminating skull base, Circle of Willis & brainstem */}
+        <directionalLight
+          position={[-40, -155, 95]}
+          intensity={0.55}
+          color="#a5b4fc"
         />
         <pointLight
-          position={[0, -90, 90]}
-          intensity={0.45}
-          color="#818cf8"
+          position={[0, 110, -160]}
+          intensity={0.4}
+          color="#cbd5e1"
         />
 
-        {/* Subtle polar studio floor grid */}
+        {/* Subtle polar studio floor grid below MNI152 brainstem / skull base */}
         <gridHelper
-          args={[220, 22, "#1e293b", "#0f172a"]}
-          position={[0, -28, 0]}
+          args={[240, 24, "#1e293b", "#0f172a"]}
+          position={[0, -76, -14]}
         />
 
-        {/* Synthetic Cranial Dome */}
-        <CranialDome phantom={phantom} />
-
-        {/* Avoidance Structures (vessels, tracts, ventricles, skull boundaries) */}
-        {phantom.structures.map((structure) => (
-          <AvoidanceStructureMesh
-            key={structure.id}
-            structure={structure}
-            collisionProb={result?.collisionProbByStructure[structure.id] ?? 0}
-            showLabel={showLabels}
+        {/* Stage 2: High-Fidelity Proportional MNI152 3D Anatomical Atlas */}
+        {resolvedAnatomy.showMniAtlas && (
+          <MniAnatomyAtlasMesh
+            layers={resolvedAnatomy.layers}
+            cortexOpacity={resolvedAnatomy.cortexOpacity}
+            clipping={resolvedAnatomy.clipping}
           />
-        ))}
+        )}
+
+        {/* Optional Parametric SDF Cranial Dome Overlay */}
+        {showParametric && <CranialDome phantom={phantom} />}
+
+        {/* Parametric Avoidance Structures (or label-only markers when MNI atlas is solo) */}
+        {(showParametric || showLabels) &&
+          phantom.structures.map((structure) => (
+            <AvoidanceStructureMesh
+              key={structure.id}
+              structure={structure}
+              collisionProb={result?.collisionProbByStructure[structure.id] ?? 0}
+              showLabel={showLabels}
+              showGeometry={showParametric}
+            />
+          ))}
 
         {/* Deep Synthetic Target Sphere */}
         <TargetBeacon
@@ -844,7 +896,11 @@ export const NeuroViewport3D = forwardRef<
       <div className="pointer-events-none absolute bottom-3 right-3 z-10 hidden rounded-md border border-slate-800/70 bg-slate-950/70 px-2.5 py-1 text-[10px] text-slate-400 backdrop-blur-sm md:block">
         <span className="font-semibold text-slate-200">{phantom.name}</span>
         <span className="mx-1.5 text-slate-600">•</span>
-        <span>Synthetic Parametric Phantom (MNI-Inspired Research Atlas)</span>
+        <span>
+          {resolvedAnatomy.showMniAtlas
+            ? "MNI152-ICBM2009c + FreeSurfer Research Atlas (Synthetic)"
+            : "Synthetic Parametric Phantom (MNI-Inspired Research Atlas)"}
+        </span>
       </div>
     </div>
   );

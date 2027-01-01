@@ -15,6 +15,7 @@ import {
   Loader2,
   Play,
   RotateCcw,
+  Scissors,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -49,14 +50,133 @@ import type {
 } from "@/lib/gemini-schemas";
 import { runMonteCarloInWorker } from "@/lib/worker-client";
 import {
+  DEFAULT_ANATOMY_CONFIG,
+  DEFAULT_CLIPPING_CONFIG,
   NeuroViewport3D,
+  type AnatomyConfig,
   type CameraPreset,
+  type MniAnatomyLayerVisibility,
   type NeuroViewport3DHandle,
   type SimulationMode,
 } from "@/components/NeuroViewport3D";
 
-type DrawerTab = "physics" | "gemini";
+type DrawerTab = "physics" | "anatomy" | "gemini";
 type ComparisonView = "naive" | "optimized";
+type AnatomyPresetId =
+  | "translucent-full"
+  | "opaque-cortex"
+  | "deep-neurovascular"
+  | "mid-sagittal";
+
+interface AnatomyPresetDef {
+  id: AnatomyPresetId;
+  label: string;
+  subtitle: string;
+  cortexOpacity: number;
+  layers: MniAnatomyLayerVisibility;
+}
+
+const ANATOMY_PRESETS: AnatomyPresetDef[] = [
+  {
+    id: "translucent-full",
+    label: "Translucent Full",
+    subtitle: "36% cortex + deep neurovascular + vault",
+    cortexOpacity: 0.36,
+    layers: {
+      cortexLeft: true,
+      cortexRight: true,
+      cerebellum: true,
+      brainstem: true,
+      ventricles: true,
+      thalamus: true,
+      deepNuclei: true,
+      tracts: true,
+      arteries: true,
+      veins: true,
+      skullInner: true,
+      skullOuter: false,
+    },
+  },
+  {
+    id: "opaque-cortex",
+    label: "Opaque Cortex",
+    subtitle: "100% solid gyri, sulci & Sylvian fissure",
+    cortexOpacity: 1.0,
+    layers: {
+      cortexLeft: true,
+      cortexRight: true,
+      cerebellum: true,
+      brainstem: true,
+      ventricles: false,
+      thalamus: false,
+      deepNuclei: false,
+      tracts: false,
+      arteries: true,
+      veins: true,
+      skullInner: false,
+      skullOuter: false,
+    },
+  },
+  {
+    id: "deep-neurovascular",
+    label: "Deep Neurovascular",
+    subtitle: "Cortex stripped — CoW, MCA/ACA/PCA, CST",
+    cortexOpacity: 0.0,
+    layers: {
+      cortexLeft: false,
+      cortexRight: false,
+      cerebellum: true,
+      brainstem: true,
+      ventricles: true,
+      thalamus: true,
+      deepNuclei: true,
+      tracts: true,
+      arteries: true,
+      veins: true,
+      skullInner: true,
+      skullOuter: false,
+    },
+  },
+  {
+    id: "mid-sagittal",
+    label: "Mid-Sagittal Cut",
+    subtitle: "R stripped, L 92%, midline ACA & brainstem",
+    cortexOpacity: 0.92,
+    layers: {
+      cortexLeft: true,
+      cortexRight: false,
+      cerebellum: true,
+      brainstem: true,
+      ventricles: true,
+      thalamus: true,
+      deepNuclei: true,
+      tracts: true,
+      arteries: true,
+      veins: true,
+      skullInner: false,
+      skullOuter: false,
+    },
+  },
+];
+
+const ANATOMY_LAYER_META: Array<{
+  key: keyof MniAnatomyLayerVisibility;
+  label: string;
+  swatch: string;
+}> = [
+  { key: "cortexLeft", label: "Left Cortex (fsavg5)", swatch: "#d89a94" },
+  { key: "cortexRight", label: "Right Cortex (fsavg5)", swatch: "#d89a94" },
+  { key: "cerebellum", label: "Cerebellum", swatch: "#c89690" },
+  { key: "brainstem", label: "Brainstem", swatch: "#d6b49c" },
+  { key: "ventricles", label: "Ventricles (CSF)", swatch: "#38bdf8" },
+  { key: "thalamus", label: "Thalamus", swatch: "#a78bfa" },
+  { key: "deepNuclei", label: "Deep Nuclei (Striatum)", swatch: "#818cf8" },
+  { key: "tracts", label: "White Matter Tracts", swatch: "#f59e0b" },
+  { key: "arteries", label: "Arterial Tree (CoW)", swatch: "#e11d48" },
+  { key: "veins", label: "Venous Sinuses", swatch: "#2563eb" },
+  { key: "skullInner", label: "Inner Skull Vault", swatch: "#cbd5e1" },
+  { key: "skullOuter", label: "Outer Skull Contour", swatch: "#94a3b8" },
+];
 
 interface CorridorSnapshot {
   spherical: SphericalEntry;
@@ -562,6 +682,13 @@ export function SimForgeWorkbench() {
 
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<DrawerTab>("physics");
+  const [anatomyConfig, setAnatomyConfig] = useState<AnatomyConfig>(() => ({
+    ...DEFAULT_ANATOMY_CONFIG,
+    layers: { ...DEFAULT_ANATOMY_CONFIG.layers },
+    clipping: { ...DEFAULT_ANATOMY_CONFIG.clipping },
+  }));
+  const [activeAnatomyPreset, setActiveAnatomyPreset] =
+    useState<AnatomyPresetId | null>("translucent-full");
 
   const [result, setResult] = useState<MonteCarloResult | null>(null);
   const [workerRoundTripMs, setWorkerRoundTripMs] = useState<number>(0);
@@ -737,6 +864,71 @@ export function SimForgeWorkbench() {
     setCameraPreset(preset);
     setCameraResetNonce((n) => n + 1);
   }, []);
+
+  const handleApplyAnatomyPreset = useCallback((preset: AnatomyPresetDef) => {
+    setActiveAnatomyPreset(preset.id);
+    setAnatomyConfig((prev) => ({
+      ...prev,
+      showMniAtlas: true,
+      cortexOpacity: preset.cortexOpacity,
+      layers: { ...preset.layers },
+      clipping: { ...DEFAULT_CLIPPING_CONFIG },
+    }));
+  }, []);
+
+  const handleToggleAnatomyLayer = useCallback(
+    (key: keyof MniAnatomyLayerVisibility) => {
+      setActiveAnatomyPreset(null);
+      setAnatomyConfig((prev) => {
+        const nextVal = !prev.layers[key];
+        const isCortex = key === "cortexLeft" || key === "cortexRight";
+        const nextOpacity =
+          isCortex && nextVal && prev.cortexOpacity <= 0.005
+            ? 0.36
+            : prev.cortexOpacity;
+        return {
+          ...prev,
+          cortexOpacity: nextOpacity,
+          layers: {
+            ...prev.layers,
+            [key]: nextVal,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const handleCortexOpacityChange = useCallback((pct: number) => {
+    const nextOpacity = clamp(pct / 100, 0, 1);
+    setActiveAnatomyPreset(null);
+    setAnatomyConfig((prev) => {
+      const reviveCortex =
+        nextOpacity > 0.01 &&
+        !prev.layers.cortexLeft &&
+        !prev.layers.cortexRight;
+      return {
+        ...prev,
+        cortexOpacity: nextOpacity,
+        layers: reviveCortex
+          ? { ...prev.layers, cortexLeft: true, cortexRight: true }
+          : prev.layers,
+      };
+    });
+  }, []);
+
+  const entryMni = useMemo<Vec3>(
+    () => [entryPoint[0], entryPoint[2], entryPoint[1]],
+    [entryPoint],
+  );
+  const targetMni = useMemo<Vec3>(
+    () => [
+      phantom.target.center[0],
+      phantom.target.center[2],
+      phantom.target.center[1],
+    ],
+    [phantom.target.center],
+  );
 
   const buildHeaders = useCallback((): Record<string, string> => {
     const headers: Record<string, string> = {
@@ -1364,6 +1556,7 @@ export function SimForgeWorkbench() {
           showLabels={showLabels}
           brainShiftVector={params.brainShiftVector}
           brainShiftMeanMm={params.brainShiftMeanMm}
+          anatomyConfig={anatomyConfig}
         />
       </div>
 
@@ -1663,32 +1856,44 @@ export function SimForgeWorkbench() {
         </button>
 
         {drawerOpen && (
-          <aside className="pointer-events-auto flex max-h-full w-[340px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
+          <aside className="pointer-events-auto flex max-h-full w-[362px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
             {/* Drawer Tab Header */}
-            <div className="grid grid-cols-2 border-b border-slate-800/90 bg-slate-900/50 p-1">
+            <div className="grid grid-cols-[1.15fr_0.8fr_1.15fr] gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
               <button
                 type="button"
                 onClick={() => setActiveTab("physics")}
-                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+                className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
                   activeTab === "physics"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-400" />
-                Physics & Geometry
+                <SlidersHorizontal className="h-3 w-3 shrink-0 text-cyan-400" />
+                <span className="truncate">Physics &amp; Geometry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("anatomy")}
+                className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
+                  activeTab === "anatomy"
+                    ? "bg-slate-800 text-white shadow"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Layers className="h-3 w-3 shrink-0 text-rose-400" />
+                <span className="truncate">Anatomy</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab("gemini")}
-                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+                className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
                   activeTab === "gemini"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Sparkles className="h-3.5 w-3.5 text-violet-400" />
-                Gemini Closed-Loop
+                <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
+                <span className="truncate">Gemini Closed-Loop</span>
               </button>
             </div>
 
@@ -1839,6 +2044,266 @@ export function SimForgeWorkbench() {
                       <span className="flex items-center gap-1">
                         <span className="h-2 w-2 rounded-full bg-emerald-400" />
                         Target
+                      </span>
+                    </div>
+                  </div>
+                </>
+              ) : activeTab === "anatomy" ? (
+                <>
+                  {/* Quick Anatomical Presets */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <Eye className="h-3 w-3 text-rose-400" />
+                        Quick Anatomical Presets
+                      </span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        MNI152 · 12 layers
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {ANATOMY_PRESETS.map((preset) => {
+                        const isActive = activeAnatomyPreset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleApplyAnatomyPreset(preset)}
+                            className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                              isActive
+                                ? "border-cyan-400/50 bg-cyan-500/15 text-cyan-100 shadow"
+                                : "border-slate-800/90 bg-slate-900/65 text-slate-200 hover:border-slate-700 hover:bg-slate-900"
+                            }`}
+                          >
+                            <div className="text-[11px] font-semibold leading-tight">
+                              {preset.label}
+                            </div>
+                            <div className="mt-0.5 text-[9px] leading-snug text-slate-400">
+                              {preset.subtitle}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Cortex Opacity Slider */}
+                  <div className="space-y-2 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Cortical Surface Opacity
+                      </span>
+                      <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                        {anatomyConfig.cortexOpacity <= 0.005
+                          ? "Stripped"
+                          : anatomyConfig.cortexOpacity >= 0.92
+                            ? "Opaque PBR"
+                            : "Translucent"}
+                      </span>
+                    </div>
+                    <SliderRow
+                      id="slider-cortex-opacity"
+                      label="Cortex Opacity (Sulcal Depth PBR)"
+                      value={Math.round(anatomyConfig.cortexOpacity * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      onChange={handleCortexOpacityChange}
+                    />
+                  </div>
+
+                  {/* Individual Layer Strip Toggles (12 MNI152 Layers + Parametric SDF Overlay) */}
+                  <div className="space-y-2 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <Layers className="h-3 w-3 text-cyan-400" />
+                        Anatomical Layers
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAnatomyConfig((prev) => ({
+                            ...prev,
+                            showMniAtlas: !prev.showMniAtlas,
+                          }))
+                        }
+                        className={`rounded px-1.5 py-0.5 font-mono text-[9px] transition ${
+                          anatomyConfig.showMniAtlas
+                            ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40"
+                            : "bg-slate-900 text-slate-400 ring-1 ring-slate-700"
+                        }`}
+                      >
+                        MNI Atlas: {anatomyConfig.showMniAtlas ? "ON" : "OFF"}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {ANATOMY_LAYER_META.map((layer) => {
+                        const isOn = anatomyConfig.layers[layer.key];
+                        return (
+                          <button
+                            key={layer.key}
+                            type="button"
+                            onClick={() => handleToggleAnatomyLayer(layer.key)}
+                            className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-left text-[10px] font-medium transition ${
+                              isOn
+                                ? "border-slate-700 bg-slate-900/90 text-slate-100"
+                                : "border-slate-800/70 bg-slate-950/50 text-slate-500 hover:border-slate-700 hover:text-slate-300"
+                            }`}
+                          >
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/20"
+                              style={{
+                                backgroundColor: layer.swatch,
+                                opacity: isOn ? 1 : 0.28,
+                              }}
+                            />
+                            <span className="min-w-0 flex-1 truncate">
+                              {layer.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Parametric SDF Overlay Toggle */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAnatomyConfig((prev) => ({
+                          ...prev,
+                          showParametricOverlay: !prev.showParametricOverlay,
+                        }))
+                      }
+                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                        anatomyConfig.showParametricOverlay
+                          ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                          : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700"
+                      }`}
+                    >
+                      <span>Parametric SDF Overlay</span>
+                      <span className="font-mono text-[10px]">
+                        {anatomyConfig.showParametricOverlay ? "VISIBLE" : "HIDDEN"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* 3-Axis Stereotactic Slicing (Clipping Planes) */}
+                  <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between">
+                      <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        <Scissors className="h-3 w-3 text-amber-400" />
+                        3-Axis Stereotactic Slicing
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {anatomyConfig.clipping.enabled && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAnatomyConfig((prev) => ({
+                                ...prev,
+                                clipping: {
+                                  ...DEFAULT_CLIPPING_CONFIG,
+                                  enabled: true,
+                                },
+                              }))
+                            }
+                            className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-slate-300 hover:border-slate-600 hover:text-white"
+                          >
+                            Reset
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAnatomyConfig((prev) => ({
+                              ...prev,
+                              clipping: {
+                                ...prev.clipping,
+                                enabled: !prev.clipping.enabled,
+                              },
+                            }))
+                          }
+                          className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                            anatomyConfig.clipping.enabled
+                              ? "bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/50"
+                              : "bg-slate-900 text-slate-400 ring-1 ring-slate-700 hover:text-slate-200"
+                          }`}
+                        >
+                          {anatomyConfig.clipping.enabled ? "ACTIVE" : "OFF"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <SliderRow
+                        id="slider-clip-sagittal"
+                        label="Sagittal X (MNI Left → Right)"
+                        value={anatomyConfig.clipping.sagittalX}
+                        min={-80}
+                        max={80}
+                        step={1}
+                        unit=" mm"
+                        disabled={!anatomyConfig.clipping.enabled}
+                        onChange={(sagittalX) =>
+                          setAnatomyConfig((prev) => ({
+                            ...prev,
+                            clipping: { ...prev.clipping, sagittalX },
+                          }))
+                        }
+                      />
+                      <SliderRow
+                        id="slider-clip-coronal"
+                        label="Coronal Y (MNI Post → Ant)"
+                        value={anatomyConfig.clipping.coronalY}
+                        min={-110}
+                        max={80}
+                        step={1}
+                        unit=" mm"
+                        disabled={!anatomyConfig.clipping.enabled}
+                        onChange={(coronalY) =>
+                          setAnatomyConfig((prev) => ({
+                            ...prev,
+                            clipping: { ...prev.clipping, coronalY },
+                          }))
+                        }
+                      />
+                      <SliderRow
+                        id="slider-clip-axial"
+                        label="Axial Z (MNI Inf → Sup)"
+                        value={anatomyConfig.clipping.axialZ}
+                        min={-70}
+                        max={90}
+                        step={1}
+                        unit=" mm"
+                        disabled={!anatomyConfig.clipping.enabled}
+                        onChange={(axialZ) =>
+                          setAnatomyConfig((prev) => ({
+                            ...prev,
+                            clipping: { ...prev.clipping, axialZ },
+                          }))
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  {/* Compact MNI152 Stereotactic Coordinates Readout */}
+                  <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-slate-900/55 p-2.5 font-mono text-[10px]">
+                    <div className="flex items-center justify-between text-[9px] uppercase tracking-wider text-slate-400">
+                      <span>MNI152 Stereotactic Coords</span>
+                      <span className="text-slate-500">RAS (+X R, +Y A, +Z S)</span>
+                    </div>
+                    <div className="flex justify-between text-slate-400">
+                      <span>Entry MNI [X, Y, Z]:</span>
+                      <span className="text-cyan-200">
+                        [{entryMni.map((v) => v.toFixed(1)).join(", ")}] mm
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-slate-400">
+                      <span>Target MNI [X, Y, Z]:</span>
+                      <span className="text-emerald-300">
+                        [{targetMni.map((v) => v.toFixed(1)).join(", ")}] mm
                       </span>
                     </div>
                   </div>

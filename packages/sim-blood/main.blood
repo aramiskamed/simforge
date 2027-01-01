@@ -37,6 +37,35 @@ priv struct NativeBenchmarkReport {
     phantoms: Vec<PhantomReport>,
 }
 
+@derive(std.Json)
+priv struct HybridCorridorReport {
+    corridor_id: str,
+    num_samples: u32,
+    seed: u32,
+    active_mask: u32,
+    collision_count: u32,
+    collision_prob_total: f64,
+    vessel_prob: f64,
+    tract_prob: f64,
+    ventricle_prob: f64,
+    deep_critical_prob: f64,
+    skull_prob: f64,
+    min_distance_p95_mm: f64,
+    det_collision: bool,
+    det_min_clearance_mm: f64,
+    path_length_mm: f64,
+    elapsed_ms: f64,
+}
+
+@derive(std.Json)
+priv struct HybridNativeReport {
+    engine: str,
+    segment_count: u64,
+    benchmarks_risky: Vec<BenchRow>,
+    benchmarks_safe: Vec<BenchRow>,
+    corridors: Vec<HybridCorridorReport>,
+}
+
 priv fn failure_factor_name(code: u32) -> str {
     if code == 1u32 {
         "brain_shift"
@@ -118,7 +147,218 @@ priv fn eval_corridor_report(
     }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn load_manifest_chains(manifest_bytes: [u8]) -> (Vec<f64>, Vec<u8>) fails { std.json.Bad } {
+    let cap_geom: Vec<f64> = []
+    let cap_cat: Vec<u8> = []
+
+    let root = std.json.Cursor.new(manifest_bytes)
+    let chains_cur = root.field("analyticalChains")?
+    loop {
+        let chain_opt = chains_cur.next_elem()?
+        match chain_opt {
+            .None => break,
+            .Some(chain_cur) => {
+                let cat_str: str = chain_cur.field("category")?.as_str()?
+                let cat_code: u8 = if cat_str == "tract" { 1u8 } else { 0u8 }
+                let segs_cur = chain_cur.field("segments")?
+                loop {
+                    let seg_opt = segs_cur.next_elem()?
+                    match seg_opt {
+                        .None => break,
+                        .Some(seg_cur) => {
+                            let a_cur = seg_cur.field("a")?
+                            let ax: f64 = a_cur.index(0u64)?.as_f64()?
+                            let ay: f64 = a_cur.index(1u64)?.as_f64()?
+                            let az: f64 = a_cur.index(2u64)?.as_f64()?
+
+                            let b_cur = seg_cur.field("b")?
+                            let bx_end: f64 = b_cur.index(0u64)?.as_f64()?
+                            let by_end: f64 = b_cur.index(1u64)?.as_f64()?
+                            let bz_end: f64 = b_cur.index(2u64)?.as_f64()?
+
+                            let radius_mm: f64 = seg_cur.field("radiusMm")?.as_f64()?
+
+                            let dx: f64 = bx_end - ax
+                            let dy: f64 = by_end - ay
+                            let dz: f64 = bz_end - az
+                            let dot: f64 = dx * dx + dy * dy + dz * dz
+                            let inv_dot: f64 = if dot > 1e-12 { 1.0 / dot } else { 0.0 }
+
+                            cap_geom.push(ax)
+                            cap_geom.push(ay)
+                            cap_geom.push(az)
+                            cap_geom.push(dx)
+                            cap_geom.push(dy)
+                            cap_geom.push(dz)
+                            cap_geom.push(inv_dot)
+                            cap_geom.push(radius_mm)
+                            cap_cat.push(cat_code)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (cap_geom, cap_cat)
+}
+
+priv fn make_hybrid_cfg(entry: Vec3, target: Vec3, num_samples: u32, seed: u32, active_mask: u32) -> HybridMniConfig {
+    HybridMniConfig {
+        entry: entry,
+        target: target,
+        num_samples: SampleCount(num_samples),
+        sigma_entry_mm: NonNegativeMm(1.5),
+        sigma_angle_deg: NonNegativeMm(1.0),
+        brain_shift_mean_mm: NonNegativeMm(5.0),
+        brain_shift_vec: Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        cannula_radius_mm: PositiveMm(1.5),
+        safety_margin_mm: NonNegativeMm(1.0),
+        seed: seed,
+        active_mask: active_mask,
+    }
+}
+
+priv fn bench_hybrid_samples(
+    meta: SdfGridMeta,
+    sdf_grid: [i16],
+    cap_geom: [f64],
+    cap_cat: [u8],
+    entry: Vec3,
+    target: Vec3,
+    num_samples: u32,
+    runs: u32,
+) -> BenchRow needs { std.sys.Clock } {
+    // Warmup run
+    let warm_cfg = make_hybrid_cfg(entry, target, 1000u32, 42u32, MNI_LAYER_ALL)
+    let _ = run_hybrid_mni_monte_carlo(meta, sdf_grid, cap_geom, cap_cat, warm_cfg)
+
+    let times: Vec<f64> = Vec.with_capacity<f64>(runs.to_u64())
+    let i: u32 = 0u32
+    while i < runs {
+        let cfg = make_hybrid_cfg(entry, target, num_samples, 42u32 + i, MNI_LAYER_ALL)
+        let timer = std.time.Timer.start()
+        let _ = run_hybrid_mni_monte_carlo(meta, sdf_grid, cap_geom, cap_cat, cfg)
+        let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1_000_000.0
+        times.push(elapsed_ms)
+        i += 1u32
+    }
+
+    times.sort_unstable_by { a, b =>
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+
+    let mid: u64 = times.len() / 2u64
+    let median_ms: f64 = times[mid]
+    let min_ms: f64 = times[0u64]
+    let max_ms: f64 = times[times.len() - 1u64]
+    let sps: u64 = if median_ms > 0.0 {
+        std.f64.round((num_samples.to_f64() / median_ms) * 1000.0).to_u64()
+    } else {
+        0u64
+    }
+
+    BenchRow {
+        num_samples: num_samples,
+        runs: runs,
+        median_ms: median_ms,
+        min_ms: min_ms,
+        max_ms: max_ms,
+        samples_per_sec: sps,
+    }
+}
+
+priv fn eval_hybrid_corridor_report(
+    corridor_id: str,
+    meta: SdfGridMeta,
+    sdf_grid: [i16],
+    cap_geom: [f64],
+    cap_cat: [u8],
+    entry: Vec3,
+    target: Vec3,
+    num_samples: u32,
+    seed: u32,
+    active_mask: u32,
+) -> HybridCorridorReport needs { std.sys.Clock } {
+    let cfg = make_hybrid_cfg(entry, target, num_samples, seed, active_mask)
+    let timer = std.time.Timer.start()
+    let summary = run_hybrid_mni_monte_carlo(meta, sdf_grid, cap_geom, cap_cat, cfg)
+    let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1_000_000.0
+    HybridCorridorReport {
+        corridor_id: corridor_id.clone(),
+        num_samples: num_samples,
+        seed: seed,
+        active_mask: active_mask,
+        collision_count: summary.collision_count,
+        collision_prob_total: summary.collision_prob_total,
+        vessel_prob: summary.vessel_prob,
+        tract_prob: summary.tract_prob,
+        ventricle_prob: summary.ventricle_prob,
+        deep_critical_prob: summary.deep_critical_prob,
+        skull_prob: summary.skull_prob,
+        min_distance_p95_mm: summary.min_distance_p95_mm,
+        det_collision: summary.det_collision,
+        det_min_clearance_mm: summary.det_min_clearance_mm,
+        path_length_mm: summary.path_length_mm,
+        elapsed_ms: elapsed_ms,
+    }
+}
+
+priv fn run_mni_hybrid_cli(sdf_path: str, manifest_path: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let sdf_bytes: Vec<u8> = std.sys.Fs.read(sdf_path)?
+    let (meta, sdf_grid) = parse_sfg2_bytes(sdf_bytes)?
+
+    let manifest_bytes: Vec<u8> = std.sys.Fs.read(manifest_path)?
+    let (cap_geom, cap_cat) = load_manifest_chains(manifest_bytes)?
+
+    let risky_entry = Vec3 { x: 64.0, y: 8.0, z: -2.0 }
+    let risky_target = Vec3 { x: 38.0, y: 12.0, z: 10.0 }
+    let safe_entry = Vec3 { x: 24.0, y: 58.0, z: 28.0 }
+    let safe_target = Vec3 { x: 32.0, y: 24.0, z: 22.0 }
+
+    let benchmarks_risky: Vec<BenchRow> = []
+    benchmarks_risky.push(move bench_hybrid_samples(meta, sdf_grid, cap_geom, cap_cat, risky_entry, risky_target, 10000u32, 5u32))
+    benchmarks_risky.push(move bench_hybrid_samples(meta, sdf_grid, cap_geom, cap_cat, risky_entry, risky_target, 100000u32, 3u32))
+
+    let benchmarks_safe: Vec<BenchRow> = []
+    benchmarks_safe.push(move bench_hybrid_samples(meta, sdf_grid, cap_geom, cap_cat, safe_entry, safe_target, 10000u32, 5u32))
+    benchmarks_safe.push(move bench_hybrid_samples(meta, sdf_grid, cap_geom, cap_cat, safe_entry, safe_target, 100000u32, 3u32))
+
+    let corridors: Vec<HybridCorridorReport> = []
+    corridors.push(move eval_hybrid_corridor_report("mni152_trans_sylvian_risky_10k", meta, sdf_grid, cap_geom, cap_cat, risky_entry, risky_target, 10000u32, 42u32, MNI_LAYER_ALL))
+    corridors.push(move eval_hybrid_corridor_report("mni152_trans_sylvian_risky_100k", meta, sdf_grid, cap_geom, cap_cat, risky_entry, risky_target, 100000u32, 42u32, MNI_LAYER_ALL))
+    corridors.push(move eval_hybrid_corridor_report("mni152_trans_sylvian_ghost_no_vessels_10k", meta, sdf_grid, cap_geom, cap_cat, risky_entry, risky_target, 10000u32, 42u32, 30u32))
+    corridors.push(move eval_hybrid_corridor_report("mni152_superior_frontal_safe_10k", meta, sdf_grid, cap_geom, cap_cat, safe_entry, safe_target, 10000u32, 42u32, MNI_LAYER_ALL))
+    corridors.push(move eval_hybrid_corridor_report("mni152_superior_frontal_safe_100k", meta, sdf_grid, cap_geom, cap_cat, safe_entry, safe_target, 100000u32, 42u32, MNI_LAYER_ALL))
+
+    let report = HybridNativeReport {
+        engine: "sim-blood-native",
+        segment_count: cap_cat.len(),
+        benchmarks_risky: benchmarks_risky,
+        benchmarks_safe: benchmarks_safe,
+        corridors: corridors,
+    }
+    let json: str = std.json.encode(report)
+    std.sys.Stdio.write_out("$json\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let args: Vec<str> = std.os.args()
+    if args.len() >= 1u64 && args[0u64] == "--mni-hybrid" {
+        let sdf_path: str = if args.len() >= 2u64 {
+            args[1u64].clone()
+        } else {
+            "/opt/simforge/apps/web/public/anatomy/mni152_sdf_grid.bin"
+        }
+        let manifest_path: str = if args.len() >= 3u64 {
+            args[2u64].clone()
+        } else {
+            "/opt/simforge/apps/web/public/anatomy/mni152_atlas_manifest.json"
+        }
+        run_mni_hybrid_cli(sdf_path, manifest_path)?
+        return ()
+    }
+
     let benchmarks: Vec<BenchRow> = []
     benchmarks.push(move bench_samples(10000u32, 7u32))
     benchmarks.push(move bench_samples(100000u32, 3u32))

@@ -190,3 +190,147 @@ test "property: increasing safety margin never decreases Monte Carlo collision c
     let r2 = run_monte_carlo_batch(structures, cfg2)
     assert r2.collision_count >= r1.collision_count
 }
+
+// ── 4. Stage 2 Hybrid 3D SDF Grid & Ghost Physics Tests ──────────────────────────
+
+priv fn make_synthetic_linear_grid() -> (SdfGridMeta, Vec<i16>) {
+    // 3x3x3 grid with origin (0,0,0), spacing 2.0mm, scale 0.01mm
+    // Channel 0 (ventricles): f(x, y, z) = 100 * (x + 2*y + 3*z) -> exact linear field in mm!
+    // Channel 1 (deep): constant +20.0mm (2000)
+    // Channel 2 (skull vault): +15.0mm (1500) everywhere except x == 4.0mm where -5.0mm (-500)
+    let meta = make_sdf_grid_meta(3u32, 3u32, 3u32, 0.0, 0.0, 0.0, 2.0, 0.01)
+    let ch_len: u64 = 27u64
+    let grid: Vec<i16> = Vec.filled<i16>(ch_len * 3u64, 0i16)
+    let ix: u64 = 0u64
+    while ix < 3u64 {
+        let iy: u64 = 0u64
+        while iy < 3u64 {
+            let iz: u64 = 0u64
+            while iz < 3u64 {
+                let idx: u64 = (ix * 3u64 + iy) * 3u64 + iz
+                let x_mm: i32 = (ix * 2u64).to_i32()
+                let y_mm: i32 = (iy * 2u64).to_i32()
+                let z_mm: i32 = (iz * 2u64).to_i32()
+                grid[idx] = ((x_mm + 2i32 * y_mm + 3i32 * z_mm) * 100i32).to_i16()
+                grid[ch_len + idx] = 2000i16
+                grid[ch_len * 2u64 + idx] = if ix == 2u64 { -200i16 } else { 1500i16 }
+                iz += 1u64
+            }
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+    (meta, grid)
+}
+
+test "trilinear 3D SDF interpolation is exact on linear fields and handles OOB cleanly" {
+    let (meta, grid) = make_synthetic_linear_grid()
+    // At (1.5, 2.5, 3.5): x + 2*y + 3*z = 1.5 + 5.0 + 10.5 = 17.0mm
+    let v_mid: f64 = sample_trilinear_sdf(meta, grid, 0u64, 1.5, 2.5, 3.5, 100.0)
+    assert approx_eq(v_mid, 17.0, 1e-9)
+
+    // Exact upper boundary vertex (4.0, 4.0, 4.0): 4 + 8 + 12 = 24.0mm
+    let v_max: f64 = sample_trilinear_sdf(meta, grid, 0u64, 4.0, 4.0, 4.0, 100.0)
+    assert approx_eq(v_max, 24.0, 1e-9)
+
+    // Out-of-bounds returns fallback
+    let v_oob: f64 = sample_trilinear_sdf(meta, grid, 0u64, -0.1, 1.0, 1.0, 100.0)
+    assert approx_eq(v_oob, 100.0, 1e-12)
+}
+
+test "hybrid MNI engine respects Ghost Physics layer bitmask and skull entry exemption (t >= 0.12)" {
+    let (meta, grid) = make_synthetic_linear_grid()
+    // One vessel capsule at (1.0, 1.0, 1.0) -> (1.0, 3.0, 1.0), radius 1.5mm (directly intersects ray)
+    // One tract capsule far away at (1.0, 3.8, 3.8) -> (1.0, 4.0, 3.8), radius 0.5mm (cleared by > 1mm)
+    let cap_geom: [f64; 16] = [
+        1.0, 1.0, 1.0, 0.0, 2.0, 0.0, 0.25, 1.5,
+        1.0, 3.8, 3.8, 0.0, 0.2, 0.0, 25.0, 0.5,
+    ]
+    let cap_cat: [u8; 2] = [0u8, 1u8]
+
+    // Ray starts at x=4.0 (skull vault is -2.0mm at t=0 -> exempted!) and moves inward to (0.0, 2.0, 1.0)
+    // At t=0.125, x=3.5 -> skull vault = +2.25mm, clearance = +0.75mm > 0 (safe!)
+    let cfg_all = HybridMniConfig {
+        entry: Vec3 { x: 4.0, y: 2.0, z: 1.0 },
+        target: Vec3 { x: 0.0, y: 2.0, z: 1.0 },
+        num_samples: SampleCount(64u32),
+        sigma_entry_mm: NonNegativeMm(0.0),
+        sigma_angle_deg: NonNegativeMm(0.0),
+        brain_shift_mean_mm: NonNegativeMm(0.0),
+        brain_shift_vec: Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        cannula_radius_mm: PositiveMm(1.0),
+        safety_margin_mm: NonNegativeMm(0.5),
+        seed: 42u32,
+        active_mask: MNI_LAYER_ALL,
+    }
+    let res_all = run_hybrid_mni_monte_carlo(meta, grid, cap_geom, cap_cat, cfg_all)
+    assert res_all.det_collision
+    assert res_all.collision_count == 64u32
+    assert approx_eq(res_all.vessel_prob, 1.0, 1e-12)
+    assert approx_eq(res_all.tract_prob, 0.0, 1e-12)
+    assert approx_eq(res_all.skull_prob, 0.0, 1e-12)
+
+    // Ghost Physics: disable vessels (bit 0) -> 0 collisions (even with skull active, thanks to t >= 0.12 exemption!)
+    let cfg_ghost = HybridMniConfig {
+        entry: Vec3 { x: 4.0, y: 2.0, z: 1.0 },
+        target: Vec3 { x: 0.0, y: 2.0, z: 1.0 },
+        num_samples: SampleCount(64u32),
+        sigma_entry_mm: NonNegativeMm(0.0),
+        sigma_angle_deg: NonNegativeMm(0.0),
+        brain_shift_mean_mm: NonNegativeMm(0.0),
+        brain_shift_vec: Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        cannula_radius_mm: PositiveMm(1.0),
+        safety_margin_mm: NonNegativeMm(0.5),
+        seed: 42u32,
+        active_mask: MNI_LAYER_ALL ^ MNI_LAYER_VESSELS,
+    }
+    let res_ghost = run_hybrid_mni_monte_carlo(meta, grid, cap_geom, cap_cat, cfg_ghost)
+    assert !res_ghost.det_collision
+    assert res_ghost.collision_count == 0u32
+}
+
+test "property: enabling more Ghost Physics layers never decreases collision count" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let (meta, grid) = make_synthetic_linear_grid()
+    let cap_geom: [f64; 16] = [
+        1.0, 1.0, 1.0, 0.0, 2.0, 0.0, 0.25, 1.5,
+        1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 1.5,
+    ]
+    let cap_cat: [u8; 2] = [0u8, 1u8]
+
+    let mask_a: u32 = t.pick(32u64).to_u32()
+    let mask_b: u32 = mask_a | t.pick(32u64).to_u32()
+    let run_seed: u32 = (t.pick(1000u64) + 1u64).to_u32()
+
+    let cfg_a = HybridMniConfig {
+        entry: Vec3 { x: 3.5, y: 2.0, z: 1.5 },
+        target: Vec3 { x: 0.5, y: 2.0, z: 1.5 },
+        num_samples: SampleCount(32u32),
+        sigma_entry_mm: NonNegativeMm(0.5),
+        sigma_angle_deg: NonNegativeMm(1.0),
+        brain_shift_mean_mm: NonNegativeMm(1.0),
+        brain_shift_vec: Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        cannula_radius_mm: PositiveMm(1.0),
+        safety_margin_mm: NonNegativeMm(0.5),
+        seed: run_seed,
+        active_mask: mask_a,
+    }
+    let cfg_b = HybridMniConfig {
+        entry: Vec3 { x: 3.5, y: 2.0, z: 1.5 },
+        target: Vec3 { x: 0.5, y: 2.0, z: 1.5 },
+        num_samples: SampleCount(32u32),
+        sigma_entry_mm: NonNegativeMm(0.5),
+        sigma_angle_deg: NonNegativeMm(1.0),
+        brain_shift_mean_mm: NonNegativeMm(1.0),
+        brain_shift_vec: Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        cannula_radius_mm: PositiveMm(1.0),
+        safety_margin_mm: NonNegativeMm(0.5),
+        seed: run_seed,
+        active_mask: mask_b,
+    }
+
+    let ra = run_hybrid_mni_monte_carlo(meta, grid, cap_geom, cap_cat, cfg_a)
+    let rb = run_hybrid_mni_monte_carlo(meta, grid, cap_geom, cap_cat, cfg_b)
+    assert rb.collision_count >= ra.collision_count
+    assert rb.det_min_clearance_mm <= ra.det_min_clearance_mm + 1e-12
+}

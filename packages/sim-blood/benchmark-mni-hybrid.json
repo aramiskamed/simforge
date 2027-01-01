@@ -1,0 +1,445 @@
+{
+  "generatedAt": "2027-01-01T13:28:29.627Z",
+  "atlas": {
+    "sdfGridFile": "apps/web/public/anatomy/mni152_sdf_grid.bin",
+    "dims": [
+      67,
+      65,
+      77
+    ],
+    "originSim3D": [
+      -82.5,
+      -70,
+      -112.5
+    ],
+    "spacingMm": 2.5,
+    "scaleMmPerUnit": 0.009999999776482582,
+    "channels": [
+      "ventricles",
+      "brainstem_and_deep_nuclei",
+      "skull_inner_vault_margin"
+    ],
+    "analyticalChains": 36,
+    "analyticalSegments": 226
+  },
+  "corridorDefinitions": {
+    "riskyTransSylvian": {
+      "entry": [
+        64,
+        8,
+        -2
+      ],
+      "target": [
+        38,
+        12,
+        10
+      ]
+    },
+    "safeSuperiorFrontal": {
+      "entry": [
+        24,
+        58,
+        28
+      ],
+      "target": [
+        32,
+        24,
+        22
+      ]
+    },
+    "perturbationParams": {
+      "sigmaEntryMm": 1.5,
+      "sigmaAngleDeg": 1,
+      "brainShiftMeanMm": 5,
+      "brainShiftVector": [
+        0,
+        -1,
+        0
+      ],
+      "cannulaRadiusMm": 1.5,
+      "safetyMarginMm": 1,
+      "seed": 42
+    }
+  },
+  "environment": {
+    "node": "v24.22.3",
+    "platform": "linux-x64",
+    "blood": "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)",
+    "buildFlags": "--release --lto full"
+  },
+  "artifacts": {
+    "wasm": {
+      "path": "packages/sim-blood/dist/sim_blood.wasm",
+      "target": "wasm32-unknown-unknown",
+      "rawBytes": 51773,
+      "gzipBytes": 20204,
+      "hostImports": 0,
+      "exports": [
+        "memory:memory",
+        "__wasm_call_ctors:function",
+        "blood_alloc:function",
+        "blood_free:function",
+        "__blood_last_trap_ptr:function",
+        "sim_blood_eval_mni_hybrid:function",
+        "sim_blood_run_phantom:function",
+        "sim_blood_run_sylvian:function",
+        "sim_blood_wasm_root:function"
+      ]
+    },
+    "native": {
+      "path": "packages/sim-blood/dist/sim-blood-native",
+      "target": "x86_64-unknown-linux-gnu",
+      "rawBytes": 330832
+    }
+  },
+  "comparison": {
+    "riskyTransSylvian": {
+      "samples10k": {
+        "tsMedianMs": 50.695,
+        "bloodWasmMedianMs": 33.19,
+        "bloodNativeMedianMs": 31.595,
+        "wasmSpeedupVsTs": 1.527,
+        "nativeSpeedupVsTs": 1.605
+      },
+      "samples100k": {
+        "tsMedianMs": 339.665,
+        "bloodWasmMedianMs": 351.482,
+        "bloodNativeMedianMs": 301.071,
+        "wasmSpeedupVsTs": 0.966,
+        "nativeSpeedupVsTs": 1.128
+      }
+    },
+    "safeSuperiorFrontal": {
+      "samples10k": {
+        "tsMedianMs": 24.315,
+        "bloodWasmMedianMs": 21.566,
+        "bloodNativeMedianMs": 20.064,
+        "wasmSpeedupVsTs": 1.127,
+        "nativeSpeedupVsTs": 1.212
+      },
+      "samples100k": {
+        "tsMedianMs": 250.156,
+        "bloodWasmMedianMs": 228.918,
+        "bloodNativeMedianMs": 195.156,
+        "wasmSpeedupVsTs": 1.093,
+        "nativeSpeedupVsTs": 1.282
+      }
+    }
+  },
+  "engines": {
+    "simCoreTs": {
+      "runtime": "Node v24.22.3 (linux-x64)",
+      "benchmarksRisky": [
+        {
+          "numSamples": 10000,
+          "runs": 5,
+          "medianMs": 50.695,
+          "minMs": 32.41,
+          "maxMs": 66.496,
+          "samplesPerSec": 197258
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 339.665,
+          "minMs": 339.142,
+          "maxMs": 343.954,
+          "samplesPerSec": 294408
+        }
+      ],
+      "benchmarksSafe": [
+        {
+          "numSamples": 10000,
+          "runs": 5,
+          "medianMs": 24.315,
+          "minMs": 23.533,
+          "maxMs": 25.72,
+          "samplesPerSec": 411276
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 250.156,
+          "minMs": 246.356,
+          "maxMs": 271.374,
+          "samplesPerSec": 399750
+        }
+      ]
+    },
+    "simBloodWasm": {
+      "runtime": "Node v24.22.3 (linux-x64) (WebAssembly, 0 imports)",
+      "benchmarksRisky": [
+        {
+          "numSamples": 10000,
+          "runs": 5,
+          "medianMs": 33.19,
+          "minMs": 32.008,
+          "maxMs": 39.03,
+          "samplesPerSec": 301299
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 351.482,
+          "minMs": 350.857,
+          "maxMs": 358.912,
+          "samplesPerSec": 284509
+        }
+      ],
+      "benchmarksSafe": [
+        {
+          "numSamples": 10000,
+          "runs": 5,
+          "medianMs": 21.566,
+          "minMs": 20.994,
+          "maxMs": 28.221,
+          "samplesPerSec": 463691
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 228.918,
+          "minMs": 221.658,
+          "maxMs": 275.963,
+          "samplesPerSec": 436838
+        }
+      ]
+    },
+    "simBloodNative": {
+      "runtime": "native ELF x86_64 (-O3 LTO)",
+      "benchmarksRisky": [
+        {
+          "numSamples": 10000,
+          "runs": 5,
+          "medianMs": 31.595,
+          "minMs": 30.335,
+          "maxMs": 37.571,
+          "samplesPerSec": 316505
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 301.071,
+          "minMs": 296.035,
+          "maxMs": 301.51,
+          "samplesPerSec": 332148
+        }
+      ],
+      "benchmarksSafe": [
+        {
+          "numSamples": 10000,
+          "runs": 5,
+          "medianMs": 20.064,
+          "minMs": 19.533,
+          "maxMs": 20.65,
+          "samplesPerSec": 498415
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 195.156,
+          "minMs": 191.37,
+          "maxMs": 208.719,
+          "samplesPerSec": 512411
+        }
+      ]
+    }
+  },
+  "parityChecks": [
+    {
+      "corridorId": "mni152_trans_sylvian_risky_10k",
+      "numSamples": 10000,
+      "seed": 42,
+      "activeMask": "0x1F",
+      "collisionCount": {
+        "ts": 5858,
+        "bloodWasm": 5858,
+        "bloodNative": 5858
+      },
+      "collisionProbTotal": {
+        "ts": 0.5858,
+        "bloodWasm": 0.5858,
+        "bloodNative": 0.5858
+      },
+      "categoryProbs": {
+        "vessel": 0.5798,
+        "tract": 0.0053,
+        "ventricle": 0,
+        "deepCritical": 0.0406,
+        "skull": 0.0002
+      },
+      "minDistanceP95Mm": {
+        "ts": -2.9099,
+        "bloodWasm": -2.9099,
+        "bloodNative": -2.9099,
+        "maxAbsDiffMm": 0
+      },
+      "detCollision": false,
+      "detMinClearanceMm": {
+        "ts": 1.407,
+        "bloodWasm": 1.407,
+        "bloodNative": 1.407,
+        "maxAbsDiffMm": 0
+      },
+      "pathLengthMm": 28.914,
+      "maxProbAbsDiff": 0,
+      "exactParity": true
+    },
+    {
+      "corridorId": "mni152_trans_sylvian_risky_100k",
+      "numSamples": 100000,
+      "seed": 42,
+      "activeMask": "0x1F",
+      "collisionCount": {
+        "ts": 58946,
+        "bloodWasm": 58946,
+        "bloodNative": 58946
+      },
+      "collisionProbTotal": {
+        "ts": 0.5895,
+        "bloodWasm": 0.5895,
+        "bloodNative": 0.5895
+      },
+      "categoryProbs": {
+        "vessel": 0.5835,
+        "tract": 0.0048,
+        "ventricle": 0,
+        "deepCritical": 0.0428,
+        "skull": 0.0002
+      },
+      "minDistanceP95Mm": {
+        "ts": -2.8799,
+        "bloodWasm": -2.8799,
+        "bloodNative": -2.8799,
+        "maxAbsDiffMm": 0
+      },
+      "detCollision": false,
+      "detMinClearanceMm": {
+        "ts": 1.407,
+        "bloodWasm": 1.407,
+        "bloodNative": 1.407,
+        "maxAbsDiffMm": 0
+      },
+      "pathLengthMm": 28.914,
+      "maxProbAbsDiff": 0,
+      "exactParity": true
+    },
+    {
+      "corridorId": "mni152_trans_sylvian_ghost_no_vessels_10k",
+      "numSamples": 10000,
+      "seed": 42,
+      "activeMask": "0x1E",
+      "collisionCount": {
+        "ts": 461,
+        "bloodWasm": 461,
+        "bloodNative": 461
+      },
+      "collisionProbTotal": {
+        "ts": 0.0461,
+        "bloodWasm": 0.0461,
+        "bloodNative": 0.0461
+      },
+      "categoryProbs": {
+        "vessel": 0,
+        "tract": 0.0053,
+        "ventricle": 0,
+        "deepCritical": 0.0406,
+        "skull": 0.0002
+      },
+      "minDistanceP95Mm": {
+        "ts": 0.0428,
+        "bloodWasm": 0.0428,
+        "bloodNative": 0.0428,
+        "maxAbsDiffMm": 0
+      },
+      "detCollision": false,
+      "detMinClearanceMm": {
+        "ts": 1.407,
+        "bloodWasm": 1.407,
+        "bloodNative": 1.407,
+        "maxAbsDiffMm": 0
+      },
+      "pathLengthMm": 28.914,
+      "maxProbAbsDiff": 0,
+      "exactParity": true
+    },
+    {
+      "corridorId": "mni152_superior_frontal_safe_10k",
+      "numSamples": 10000,
+      "seed": 42,
+      "activeMask": "0x1F",
+      "collisionCount": {
+        "ts": 3,
+        "bloodWasm": 3,
+        "bloodNative": 3
+      },
+      "collisionProbTotal": {
+        "ts": 0.0003,
+        "bloodWasm": 0.0003,
+        "bloodNative": 0.0003
+      },
+      "categoryProbs": {
+        "vessel": 0,
+        "tract": 0,
+        "ventricle": 0,
+        "deepCritical": 0,
+        "skull": 0.0003
+      },
+      "minDistanceP95Mm": {
+        "ts": 2.9098,
+        "bloodWasm": 2.9098,
+        "bloodNative": 2.9098,
+        "maxAbsDiffMm": 0
+      },
+      "detCollision": false,
+      "detMinClearanceMm": {
+        "ts": 4.9015,
+        "bloodWasm": 4.9015,
+        "bloodNative": 4.9015,
+        "maxAbsDiffMm": 0
+      },
+      "pathLengthMm": 35.44,
+      "maxProbAbsDiff": 0,
+      "exactParity": true
+    },
+    {
+      "corridorId": "mni152_superior_frontal_safe_100k",
+      "numSamples": 100000,
+      "seed": 42,
+      "activeMask": "0x1F",
+      "collisionCount": {
+        "ts": 9,
+        "bloodWasm": 9,
+        "bloodNative": 9
+      },
+      "collisionProbTotal": {
+        "ts": 0.0001,
+        "bloodWasm": 0.0001,
+        "bloodNative": 0.0001
+      },
+      "categoryProbs": {
+        "vessel": 0,
+        "tract": 0,
+        "ventricle": 0,
+        "deepCritical": 0,
+        "skull": 0.0001
+      },
+      "minDistanceP95Mm": {
+        "ts": 2.9149,
+        "bloodWasm": 2.9149,
+        "bloodNative": 2.9149,
+        "maxAbsDiffMm": 0
+      },
+      "detCollision": false,
+      "detMinClearanceMm": {
+        "ts": 4.9015,
+        "bloodWasm": 4.9015,
+        "bloodNative": 4.9015,
+        "maxAbsDiffMm": 0
+      },
+      "pathLengthMm": 35.44,
+      "maxProbAbsDiff": 0,
+      "exactParity": true
+    }
+  ]
+}

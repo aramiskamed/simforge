@@ -115,6 +115,111 @@ pub fn sim_blood_run_phantom(
     summary.collision_count
 }
 
+/// Write a `HybridMniSummary` into a caller-provided flat `[f64]` output slice (len >= 10):
+///   [0] collision_prob_total
+///   [1] vessel_prob
+///   [2] tract_prob
+///   [3] ventricle_prob
+///   [4] deep_critical_prob
+///   [5] skull_prob
+///   [6] min_distance_p95_mm
+///   [7] det_collision (0.0 or 1.0)
+///   [8] det_min_clearance_mm
+///   [9] path_length_mm
+priv fn write_hybrid_summary_out(summary: HybridMniSummary, mut out: [f64]) {
+    if out.len() >= 10u64 {
+        out[0u64] = summary.collision_prob_total
+        out[1u64] = summary.vessel_prob
+        out[2u64] = summary.tract_prob
+        out[3u64] = summary.ventricle_prob
+        out[4u64] = summary.deep_critical_prob
+        out[5u64] = summary.skull_prob
+        out[6u64] = summary.min_distance_p95_mm
+        out[7u64] = if summary.det_collision { 1.0 } else { 0.0 }
+        out[8u64] = summary.det_min_clearance_mm
+        out[9u64] = summary.path_length_mm
+    }
+}
+
+/// WebAssembly / C-ABI export: evaluate the Stage 2 Hybrid MNI152 3D SDF Grid +
+/// Analytical Vascular/Tract Chains Monte Carlo kernel with Ghost Physics layer mask.
+///
+/// Arguments:
+///   - `sdf_grid_i16`: 3 contiguous Int16 channels (`3 * nx * ny * nz`)
+///   - `grid_meta`: optional 8-float header `[nx, ny, nz, ox, oy, oz, spacing, scale]`
+///     (if empty, falls back to standard SFG2 MNI152 dimensions)
+///   - `cap_geom`: packed analytical segments, 8 f64s per segment
+///     `[ax, ay, az, bax, bay, baz, inv_ba_dot_ba, radius_mm]`
+///   - `cap_cat`: per-segment category byte (`0 = vessel`, `1 = tract`)
+///   - `out`: caller-allocated 10-element `[f64]` summary output buffer
+///
+/// Returns `collision_count` directly and fills `out[0..10]`.
+@export("sim_blood_eval_mni_hybrid")
+pub fn sim_blood_eval_mni_hybrid(
+    entry_x: f64,
+    entry_y: f64,
+    entry_z: f64,
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    num_samples: u32,
+    sigma_entry_mm: f64,
+    sigma_angle_deg: f64,
+    brain_shift_mean_mm: f64,
+    shift_vx: f64,
+    shift_vy: f64,
+    shift_vz: f64,
+    cannula_radius_mm: f64,
+    safety_margin_mm: f64,
+    seed: u32,
+    active_mask: u32,
+    sdf_grid_i16: [i16],
+    grid_meta: [f64],
+    cap_geom: [f64],
+    cap_cat: [u8],
+    mut out: [f64],
+) -> u32 {
+    let safe_samples: u32 = if num_samples == 0u32 { 1u32 } else { num_samples }
+    let safe_cannula: f64 = if cannula_radius_mm <= 0.0 { 0.1 } else { cannula_radius_mm }
+    let safe_margin: f64 = if safety_margin_mm < 0.0 { 0.0 } else { safety_margin_mm }
+    let safe_sigma_entry: f64 = if sigma_entry_mm < 0.0 { 0.0 } else { sigma_entry_mm }
+    let safe_sigma_angle: f64 = if sigma_angle_deg < 0.0 { 0.0 } else { sigma_angle_deg }
+    let safe_shift: f64 = if brain_shift_mean_mm < 0.0 { 0.0 } else { brain_shift_mean_mm }
+
+    let meta = if grid_meta.len() >= 8u64 {
+        make_sdf_grid_meta(
+            grid_meta[0u64].to_u32(),
+            grid_meta[1u64].to_u32(),
+            grid_meta[2u64].to_u32(),
+            grid_meta[3u64],
+            grid_meta[4u64],
+            grid_meta[5u64],
+            grid_meta[6u64],
+            grid_meta[7u64],
+        )
+    } else {
+        default_sfg2_meta()
+    }
+
+    let cfg = HybridMniConfig {
+        entry: Vec3 { x: entry_x, y: entry_y, z: entry_z },
+        target: Vec3 { x: target_x, y: target_y, z: target_z },
+        num_samples: SampleCount(safe_samples),
+        sigma_entry_mm: NonNegativeMm(safe_sigma_entry),
+        sigma_angle_deg: NonNegativeMm(safe_sigma_angle),
+        brain_shift_mean_mm: NonNegativeMm(safe_shift),
+        brain_shift_vec: Vec3 { x: shift_vx, y: shift_vy, z: shift_vz },
+        cannula_radius_mm: PositiveMm(safe_cannula),
+        safety_margin_mm: NonNegativeMm(safe_margin),
+        seed: seed,
+        active_mask: active_mask,
+    }
+
+    let summary = run_hybrid_mni_monte_carlo(meta, sdf_grid_i16, cap_geom, cap_cat, cfg)
+    write_hybrid_summary_out(summary, mut out)
+    summary.collision_count
+}
+
 /// Keep-alive entry root for `blood build sim_blood.wasm_root --emit cdylib --target wasm32-unknown-unknown`.
 @export("sim_blood_wasm_root")
 pub fn wasm_root(flag: u32) -> u32 {
@@ -122,6 +227,15 @@ pub fn wasm_root(flag: u32) -> u32 {
         let buf: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         let _ = sim_blood_run_sylvian(68.0, 18.0, 1u32, 1.5, 1.0, 5.0, 1.5, 1.0, 42u32, mut buf)
         let _ = sim_blood_run_phantom(0u32, 68.0, 18.0, 1u32, 42u32, mut buf)
+        let empty_grid: [i16; 3] = [0i16, 0i16, 0i16]
+        let empty_meta: [f64; 8] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 2.5, 0.01]
+        let empty_geom: [f64; 8] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]
+        let empty_cat: [u8; 1] = [0u8]
+        let _ = sim_blood_eval_mni_hybrid(
+            0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 1u32,
+            0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.5, 1.0, 42u32, MNI_LAYER_ALL,
+            empty_grid, empty_meta, empty_geom, empty_cat, mut buf,
+        )
     }
     0x5349_4d46u32
 }
