@@ -114,6 +114,46 @@ priv struct BiomechNativeReport {
     scenarios: Vec<BiomechScenarioReport>,
 }
 
+@derive(std.Json)
+priv struct PathologyScenarioReport {
+    id: str,
+    pathology_code: u32,
+    progression: f64,
+    chronicity_months: f64,
+    edema_factor: f64,
+    map_mmhg: f64,
+    lesion_volume_ml: f64,
+    edema_volume_ml: f64,
+    hydrocephalus_volume_ml: f64,
+    total_volume_load_ml: f64,
+    csf_compensated_ml: f64,
+    venous_compensated_ml: f64,
+    uncompensated_volume_ml: f64,
+    equilibrium_icp_mmhg: f64,
+    cpp_mmhg: f64,
+    compliance_reserve_pct: f64,
+    homeostasis_code: u32,
+    lesion_radius_mm: f64,
+    monro_obstruction_pct: f64,
+    ventricular_scale_factor: f64,
+    midline_shift_added_mm: f64,
+    optic_chiasm_elevation_mm: f64,
+    vascular_displacement_mm: f64,
+    aneurysm_wall_stress_kpa: f64,
+    cerebrovascular_reserve_pct: f64,
+    collateral_recruitment_pct: f64,
+    langfitt_icp_mmhg: Vec<f64>,
+}
+
+@derive(std.Json)
+priv struct PathologyNativeReport {
+    engine: str,
+    metric_count: u64,
+    langfitt_points: u64,
+    benchmark_10000_solves: BiomechBenchRow,
+    scenarios: Vec<PathologyScenarioReport>,
+}
+
 priv fn failure_factor_name(code: u32) -> str {
     if code == 1u32 {
         "brain_shift"
@@ -544,8 +584,164 @@ priv fn run_biomech_cli() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys
     std.sys.Stdio.write_out("$json\n")?
 }
 
+priv fn eval_pathology_scenario(
+    id: str,
+    code: u32,
+    progression: f64,
+    chronicity_months: f64,
+    edema_factor: f64,
+    map_mmhg: f64,
+) -> PathologyScenarioReport {
+    let langfitt: Vec<f64> = Vec.filled<f64>(PATHOLOGY_LANGFITT_POINTS, 0.0)
+    let cfg = PathologyConfig {
+        pathology_code: PathologyCode(code),
+        progression: UnitInterval(progression),
+        chronicity_months: ChronicityMonths(chronicity_months),
+        edema_factor: UnitInterval(edema_factor),
+        map_mmhg: MapMmHg(map_mmhg),
+    }
+    let s = solve_pathology_homeostasis(cfg, mut langfitt)
+    PathologyScenarioReport {
+        id: id.clone(),
+        pathology_code: code,
+        progression: progression,
+        chronicity_months: chronicity_months,
+        edema_factor: edema_factor,
+        map_mmhg: map_mmhg,
+        lesion_volume_ml: s.lesion_volume_ml,
+        edema_volume_ml: s.edema_volume_ml,
+        hydrocephalus_volume_ml: s.hydrocephalus_volume_ml,
+        total_volume_load_ml: s.total_volume_load_ml,
+        csf_compensated_ml: s.csf_compensated_ml,
+        venous_compensated_ml: s.venous_compensated_ml,
+        uncompensated_volume_ml: s.uncompensated_volume_ml,
+        equilibrium_icp_mmhg: s.equilibrium_icp_mmhg,
+        cpp_mmhg: s.cpp_mmhg,
+        compliance_reserve_pct: s.compliance_reserve_pct,
+        homeostasis_code: s.homeostasis_code,
+        lesion_radius_mm: s.lesion_radius_mm,
+        monro_obstruction_pct: s.monro_obstruction_pct,
+        ventricular_scale_factor: s.ventricular_scale_factor,
+        midline_shift_added_mm: s.midline_shift_added_mm,
+        optic_chiasm_elevation_mm: s.optic_chiasm_elevation_mm,
+        vascular_displacement_mm: s.vascular_displacement_mm,
+        aneurysm_wall_stress_kpa: s.aneurysm_wall_stress_kpa,
+        cerebrovascular_reserve_pct: s.cerebrovascular_reserve_pct,
+        collateral_recruitment_pct: s.collateral_recruitment_pct,
+        langfitt_icp_mmhg: langfitt,
+    }
+}
+
+priv fn bench_pathology_solves(solves: u32, runs: u32) -> BiomechBenchRow needs { std.sys.Clock } {
+    let codes: [u32; 10] = [0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 2u32]
+    let progs: [f64; 10] = [0.0, 0.35, 0.85, 0.35, 0.85, 0.25, 0.90, 0.40, 0.85, 0.60]
+    let chrons: [f64; 10] = [12.0, 24.0, 4.0, 12.0, 3.0, 18.0, 18.0, 36.0, 4.0, 36.0]
+    let edemas: [f64; 10] = [0.0, 0.45, 0.80, 0.50, 0.70, 0.20, 0.55, 0.30, 0.45, 0.55]
+    let maps: [f64; 10] = [90.0, 90.0, 95.0, 90.0, 88.0, 90.0, 105.0, 92.0, 85.0, 90.0]
+    let langfitt: [f64; 25] = [0.0; 25]
+
+    // Warmup
+    let w: u32 = 0u32
+    while w < 500u32 {
+        let idx: u64 = (w % 10u32).to_u64()
+        let cfg = PathologyConfig {
+            pathology_code: PathologyCode(codes[idx]),
+            progression: UnitInterval(progs[idx]),
+            chronicity_months: ChronicityMonths(chrons[idx]),
+            edema_factor: UnitInterval(edemas[idx]),
+            map_mmhg: MapMmHg(maps[idx]),
+        }
+        let _ = solve_pathology_homeostasis(cfg, mut langfitt)
+        w += 1u32
+    }
+
+    let times: Vec<f64> = Vec.with_capacity<f64>(runs.to_u64())
+    let r: u32 = 0u32
+    while r < runs {
+        let timer = std.time.Timer.start()
+        let acc: f64 = 0.0
+        let k: u32 = 0u32
+        while k < solves {
+            let idx: u64 = (k % 10u32).to_u64()
+            let cfg = PathologyConfig {
+                pathology_code: PathologyCode(codes[idx]),
+                progression: UnitInterval(progs[idx]),
+                chronicity_months: ChronicityMonths(chrons[idx]),
+                edema_factor: UnitInterval(edemas[idx]),
+                map_mmhg: MapMmHg(maps[idx]),
+            }
+            let res = solve_pathology_homeostasis(cfg, mut langfitt)
+            acc += res.equilibrium_icp_mmhg + langfitt[24u64]
+            k += 1u32
+        }
+        let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1_000_000.0
+        if acc >= 0.0 {
+            times.push(elapsed_ms)
+        }
+        r += 1u32
+    }
+
+    times.sort_unstable_by { a, b =>
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+
+    let mid: u64 = times.len() / 2u64
+    let median_ms: f64 = times[mid]
+    let min_ms: f64 = times[0u64]
+    let max_ms: f64 = times[times.len() - 1u64]
+    let sps: u64 = if median_ms > 0.0 {
+        std.f64.round((solves.to_f64() / median_ms) * 1000.0).to_u64()
+    } else {
+        0u64
+    }
+
+    BiomechBenchRow {
+        solves: solves,
+        runs: runs,
+        median_ms: median_ms,
+        min_ms: min_ms,
+        max_ms: max_ms,
+        solves_per_sec: sps,
+    }
+}
+
+priv fn run_pathology_cli() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let bench_row = bench_pathology_solves(10000u32, 7u32)
+
+    let scenarios: Vec<PathologyScenarioReport> = []
+    scenarios.push(move eval_pathology_scenario("none_baseline", 0u32, 0.0, 12.0, 0.0, 90.0))
+    scenarios.push(move eval_pathology_scenario("none_baseline_high_p", 0u32, 0.8, 24.0, 0.5, 95.0))
+    scenarios.push(move eval_pathology_scenario("tuberculum_early_chronic", 1u32, 0.25, 24.0, 0.4, 90.0))
+    scenarios.push(move eval_pathology_scenario("tuberculum_moderate_subacute", 1u32, 0.65, 12.0, 0.55, 90.0))
+    scenarios.push(move eval_pathology_scenario("tuberculum_giant_acute", 1u32, 0.95, 2.0, 0.85, 92.0))
+    scenarios.push(move eval_pathology_scenario("tuberculum_giant_chronic", 1u32, 0.95, 48.0, 0.85, 92.0))
+    scenarios.push(move eval_pathology_scenario("intraventricular_mild", 2u32, 0.25, 12.0, 0.4, 90.0))
+    scenarios.push(move eval_pathology_scenario("intraventricular_moderate_chronic", 2u32, 0.55, 24.0, 0.5, 90.0))
+    scenarios.push(move eval_pathology_scenario("intraventricular_severe_acute", 2u32, 0.85, 3.0, 0.65, 90.0))
+    scenarios.push(move eval_pathology_scenario("acoma_small_unruptured", 3u32, 0.1, 18.0, 0.2, 90.0))
+    scenarios.push(move eval_pathology_scenario("acoma_medium_dome", 3u32, 0.5, 18.0, 0.3, 95.0))
+    scenarios.push(move eval_pathology_scenario("acoma_giant_hypertensive", 3u32, 0.95, 18.0, 0.5, 110.0))
+    scenarios.push(move eval_pathology_scenario("moyamoya_early_chronic", 4u32, 0.3, 36.0, 0.2, 90.0))
+    scenarios.push(move eval_pathology_scenario("moyamoya_advanced_chronic", 4u32, 0.85, 48.0, 0.4, 90.0))
+    scenarios.push(move eval_pathology_scenario("moyamoya_advanced_acute", 4u32, 0.85, 3.0, 0.4, 90.0))
+
+    let report = PathologyNativeReport {
+        engine: "sim-blood-native",
+        metric_count: PATHOLOGY_METRIC_COUNT,
+        langfitt_points: PATHOLOGY_LANGFITT_POINTS,
+        benchmark_10000_solves: bench_row,
+        scenarios: scenarios,
+    }
+    let json: str = std.json.encode(report)
+    std.sys.Stdio.write_out("$json\n")?
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let args: Vec<str> = std.os.args()
+    if args.len() >= 1u64 && args[0u64] == "--pathology" {
+        run_pathology_cli()?
+        return ()
+    }
     if args.len() >= 1u64 && args[0u64] == "--biomech" {
         run_biomech_cli()?
         return ()

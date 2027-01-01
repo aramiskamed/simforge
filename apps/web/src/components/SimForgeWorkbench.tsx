@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Brain,
   Camera,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Cpu,
+  Crosshair,
   Download,
   Eye,
   EyeOff,
@@ -35,16 +37,24 @@ import {
   BIOMECH_PHYS_SKULL,
   BIOMECH_PHYS_VESSELS,
   COMPLIANCE_DISCLAIMER,
+  PATHOLOGY_CATALOG,
+  PATHOLOGY_LANGFITT_MAX_VOLUME_ML,
+  PATHOLOGY_MAX_ICP_MMHG,
   PHANTOMS,
   RESEARCH_ATLAS_LABEL,
   SURGICAL_HEAD_POSITIONS,
+  getPathologyCatalogEntry,
   getPhantomById,
   solveCranialBiomechanics,
+  solvePathologyHomeostasis,
   sphericalToEntryPoint,
   sweepSurgicalPositions,
   type CorridorRequest,
   type FailureFactor,
+  type HomeostasisState,
   type MonteCarloResult,
+  type PathologyHomeostasisResult,
+  type PathologyId,
   type PerturbationParams,
   type PhantomId,
   type SphericalEntry,
@@ -74,7 +84,7 @@ import {
   type SimulationMode,
 } from "@/components/NeuroViewport3D";
 
-type DrawerTab = "physics" | "anatomy" | "biomech" | "gemini";
+type DrawerTab = "physics" | "anatomy" | "biomech" | "pathology" | "gemini";
 type ComparisonView = "naive" | "optimized";
 type AnatomyPresetId =
   | "translucent-full"
@@ -309,6 +319,349 @@ function biomechRiskTone(pct: number): {
     return { text: "text-amber-300", bar: "bg-amber-400" };
   }
   return { text: "text-rose-300", bar: "bg-rose-500" };
+}
+
+const PATHOLOGY_SELECTOR_CARDS: Array<{
+  id: PathologyId;
+  label: string;
+  subtitle: string;
+  accent: string;
+}> = [
+  {
+    id: "none",
+    label: "Healthy (None)",
+    subtitle: "Normotensive baseline vault",
+    accent: "#10b981",
+  },
+  {
+    id: "tuberculum_meningioma",
+    label: "Tuberculum Meningioma",
+    subtitle: "Suprasellar mass + dural tail",
+    accent: "#d946ef",
+  },
+  {
+    id: "intraventricular_tumor",
+    label: "Intraventricular Tumor",
+    subtitle: "Monro obstruction + hydrocephalus",
+    accent: "#a855f7",
+  },
+  {
+    id: "acoma_aneurysm",
+    label: "AComA Aneurysm",
+    subtitle: "Saccular dome + Laplace stress",
+    accent: "#f43f5e",
+  },
+  {
+    id: "moyamoya_vasculopathy",
+    label: "Moyamoya",
+    subtitle: "ICA stenosis + collateral puff",
+    accent: "#fb923c",
+  },
+];
+
+function homeostasisTone(state: HomeostasisState): {
+  pill: string;
+  dot: string;
+  stroke: string;
+  text: string;
+} {
+  if (state === "COMPENSATED") {
+    return {
+      pill: "border-emerald-500/45 bg-emerald-500/15 text-emerald-300",
+      dot: "#34d399",
+      stroke: "#10b981",
+      text: "text-emerald-300",
+    };
+  }
+  if (state === "BORDERLINE") {
+    return {
+      pill: "border-amber-500/45 bg-amber-500/15 text-amber-300",
+      dot: "#fbbf24",
+      stroke: "#f59e0b",
+      text: "text-amber-300",
+    };
+  }
+  return {
+    pill: "border-rose-500/45 bg-rose-500/15 text-rose-300",
+    dot: "#fb7185",
+    stroke: "#f43f5e",
+    text: "text-rose-300",
+  };
+}
+
+function buildHomeostasisSummary(r: PathologyHomeostasisResult): string {
+  if (r.pathologyId === "none") {
+    return "Normotensive intracranial vault in baseline Monro-Kellie equilibrium (ICP 10.0 mmHg, 100% compliance & cerebrovascular reserve). Select a pathology to observe Langfitt compliance loading and 3D anatomical distortion.";
+  }
+  const statePhrase =
+    r.homeostasisState === "COMPENSATED"
+      ? `Compensated equilibrium on the flat compliance limb (ICP ${r.equilibriumIcpMmHg.toFixed(1)} mmHg, ${r.complianceReservePct.toFixed(0)}% reserve).`
+      : r.homeostasisState === "BORDERLINE"
+        ? `Borderline compliance near the Langfitt knee (ICP ${r.equilibriumIcpMmHg.toFixed(1)} mmHg, ${r.uncompensatedVolumeMl.toFixed(1)} mL uncompensated load).`
+        : `Decompensating on the steep exponential limb (ICP ${r.equilibriumIcpMmHg.toFixed(1)} mmHg, CPP ${r.cppMmHg.toFixed(0)} mmHg, ${r.complianceReservePct.toFixed(0)}% reserve).`;
+
+  switch (r.pathologyId) {
+    case "tuberculum_meningioma":
+      return `${statePhrase} Extra-axial suprasellar mass (${r.lesionVolumeMl.toFixed(1)} mL) elevates the optic chiasm by ${r.opticChiasmElevationMm.toFixed(1)} mm and drapes the ACA A1/AComA by ${r.vascularDisplacementMm.toFixed(1)} mm.`;
+    case "intraventricular_tumor":
+      return `${statePhrase} Foramen of Monro obstruction (${r.monroObstructionPct.toFixed(0)}%) reduces CSF buffering capacity to ${r.capCsfMl.toFixed(1)} mL and dilates the lateral ventricles to ${r.ventricularScaleFactor.toFixed(2)}× baseline.`;
+    case "acoma_aneurysm":
+      return `${statePhrase} ${r.aneurysmDomeDiameterMm.toFixed(1)} mm saccular dome (AR ${r.aneurysmAspectRatio.toFixed(2)}) sustains ${r.aneurysmWallStressKpa.toFixed(0)} kPa transmural Laplace wall stress at MAP ${r.params.meanArterialPressureMmHg.toFixed(0)} mmHg.`;
+    case "moyamoya_vasculopathy":
+      return `${statePhrase} ${r.stenosisPct.toFixed(0)}% distal ICA stenosis cuts Poiseuille conductance to ${(r.poiseuilleConductance * 100).toFixed(1)}%, driving ${r.collateralRecruitmentPct.toFixed(0)}% lenticulostriate recruitment with ${r.cerebrovascularReservePct.toFixed(0)}% CVR.`;
+    default:
+      return statePhrase;
+  }
+}
+
+function LangfittCurveSvg({
+  result,
+}: {
+  result: PathologyHomeostasisResult;
+}) {
+  const W = 280;
+  const H = 128;
+  const padL = 30;
+  const padR = 10;
+  const padT = 10;
+  const padB = 20;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxV = PATHOLOGY_LANGFITT_MAX_VOLUME_ML; // 60 mL
+  const maxIcp = PATHOLOGY_MAX_ICP_MMHG; // 85 mmHg
+
+  const xOf = (v: number) => padL + (clamp(v, 0, maxV) / maxV) * plotW;
+  const yOf = (icp: number) =>
+    padT + plotH - (clamp(icp, 0, maxIcp) / maxIcp) * plotH;
+
+  const pathD = useMemo(() => {
+    return result.langfittCurve
+      .map((pt, idx) => {
+        const x = xOf(pt.addedVolumeMl).toFixed(1);
+        const y = yOf(pt.icpMmHg).toFixed(1);
+        return `${idx === 0 ? "M" : "L"} ${x} ${y}`;
+      })
+      .join(" ");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result.langfittCurve]);
+
+  const opV = clamp(result.totalVolumeLoadMl, 0, maxV);
+  const opIcp = clamp(result.equilibriumIcpMmHg, 0, maxIcp);
+  const opX = xOf(opV);
+  const opY = yOf(opIcp);
+  const tone = homeostasisTone(result.homeostasisState);
+
+  const y10 = yOf(10);
+  const y18 = yOf(18);
+  const y20 = yOf(20);
+  const y26 = yOf(26);
+  const yTop = yOf(maxIcp);
+
+  const labelFlipLeft = opX > padL + plotW * 0.56;
+  const labelFlipDown = opY < padT + 22;
+  const labelX = labelFlipLeft ? opX - 6 : opX + 6;
+  const labelY = labelFlipDown ? opY + 12 : opY - 7;
+
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="h-auto w-full overflow-visible rounded-lg border border-slate-800/90 bg-slate-950/85"
+      role="img"
+      aria-label="Langfitt Intracranial Pressure-Volume Compliance Curve"
+    >
+      {/* Shaded clinical homeostasis bands: green (10-18), amber (18-26), rose (>26) */}
+      <rect
+        x={padL}
+        y={yTop}
+        width={plotW}
+        height={Math.max(0, y26 - yTop)}
+        fill="#f43f5e"
+        fillOpacity={0.11}
+      />
+      <rect
+        x={padL}
+        y={y26}
+        width={plotW}
+        height={Math.max(0, y18 - y26)}
+        fill="#f59e0b"
+        fillOpacity={0.12}
+      />
+      <rect
+        x={padL}
+        y={y18}
+        width={plotW}
+        height={Math.max(0, y10 - y18)}
+        fill="#10b981"
+        fillOpacity={0.13}
+      />
+
+      {/* Subtle vertical gridlines at 20 mL & 40 mL */}
+      {[20, 40].map((vTick) => (
+        <line
+          key={vTick}
+          x1={xOf(vTick)}
+          y1={padT}
+          x2={xOf(vTick)}
+          y2={padT + plotH}
+          stroke="#1e293b"
+          strokeWidth={0.75}
+        />
+      ))}
+
+      {/* Dashed horizontal 20 mmHg clinical intracranial hypertension threshold */}
+      <line
+        x1={padL}
+        y1={y20}
+        x2={padL + plotW}
+        y2={y20}
+        stroke="#fbbf24"
+        strokeWidth={0.9}
+        strokeDasharray="3 2.5"
+        strokeOpacity={0.8}
+      />
+      <text
+        x={padL + plotW - 2}
+        y={y20 - 2.5}
+        textAnchor="end"
+        fill="#fcd34d"
+        fontSize={7}
+        fontFamily="monospace"
+      >
+        20 mmHg
+      </text>
+
+      {/* Plot axes */}
+      <line
+        x1={padL}
+        y1={padT}
+        x2={padL}
+        y2={padT + plotH}
+        stroke="#475569"
+        strokeWidth={1}
+      />
+      <line
+        x1={padL}
+        y1={padT + plotH}
+        x2={padL + plotW}
+        y2={padT + plotH}
+        stroke="#475569"
+        strokeWidth={1}
+      />
+
+      {/* Y-axis ticks (10, 40, 85 mmHg) */}
+      {[10, 40, 80].map((icpTick) => (
+        <text
+          key={icpTick}
+          x={padL - 4}
+          y={yOf(icpTick) + 2.5}
+          textAnchor="end"
+          fill="#94a3b8"
+          fontSize={7.5}
+          fontFamily="monospace"
+        >
+          {icpTick}
+        </text>
+      ))}
+      <text
+        x={4}
+        y={padT + 6}
+        fill="#64748b"
+        fontSize={6.5}
+        fontFamily="monospace"
+      >
+        ICP
+      </text>
+
+      {/* X-axis ticks (0, 30, 60 mL) */}
+      {[0, 30, 60].map((vTick) => (
+        <text
+          key={vTick}
+          x={xOf(vTick)}
+          y={H - 5}
+          textAnchor={vTick === 0 ? "start" : vTick === 60 ? "end" : "middle"}
+          fill="#94a3b8"
+          fontSize={7.5}
+          fontFamily="monospace"
+        >
+          {vTick === 60 ? "60 mL" : vTick}
+        </text>
+      ))}
+      <text
+        x={padL + plotW * 0.5}
+        y={H - 5}
+        textAnchor="middle"
+        fill="#64748b"
+        fontSize={7}
+        fontFamily="monospace"
+        dx={-32}
+      >
+        ΔV Load
+      </text>
+
+      {/* Smooth 25-point Langfitt Pressure-Volume Compliance Curve */}
+      <path
+        d={pathD}
+        fill="none"
+        stroke="#38bdf8"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* Operating point crosshair lines */}
+      <line
+        x1={opX}
+        y1={opY}
+        x2={opX}
+        y2={padT + plotH}
+        stroke={tone.dot}
+        strokeWidth={0.9}
+        strokeDasharray="2 2"
+        strokeOpacity={0.75}
+      />
+      <line
+        x1={padL}
+        y1={opY}
+        x2={opX}
+        y2={opY}
+        stroke={tone.dot}
+        strokeWidth={0.9}
+        strokeDasharray="2 2"
+        strokeOpacity={0.75}
+      />
+
+      {/* Live glowing operating point */}
+      <circle
+        cx={opX}
+        cy={opY}
+        r={6.5}
+        fill={tone.dot}
+        fillOpacity={0.22}
+      />
+      <circle
+        cx={opX}
+        cy={opY}
+        r={3.4}
+        fill={tone.dot}
+        stroke="#020617"
+        strokeWidth={1.2}
+      />
+
+      {/* Crisp ΔV / ICP operating label */}
+      <text
+        x={labelX}
+        y={labelY}
+        textAnchor={labelFlipLeft ? "end" : "start"}
+        fill="#f8fafc"
+        fontSize={7.8}
+        fontWeight="bold"
+        fontFamily="monospace"
+      >
+        {result.totalVolumeLoadMl.toFixed(1)}mL /{" "}
+        {result.equilibriumIcpMmHg.toFixed(1)}
+      </text>
+    </svg>
+  );
 }
 
 interface CorridorSnapshot {
@@ -835,6 +1188,14 @@ export function SimForgeWorkbench() {
   const [showGhostAura, setShowGhostAura] = useState(true);
   const shiftVectorsUserTouchedRef = useRef(false);
 
+  // Stage 4: Neuropathology & Intracranial Homeostasis (Monro-Kellie / Langfitt) state
+  const [pathologyId, setPathologyId] = useState<PathologyId>("none");
+  const [pathologyProgression, setPathologyProgression] = useState(0.55);
+  const [pathologyChronicityMonths, setPathologyChronicityMonths] =
+    useState(24);
+  const [pathologyEdemaFactor, setPathologyEdemaFactor] = useState(0.45);
+  const [pathologyMapMmHg, setPathologyMapMmHg] = useState(90);
+
   const [result, setResult] = useState<MonteCarloResult | null>(null);
   const [workerRoundTripMs, setWorkerRoundTripMs] = useState<number>(0);
   const [isSimulating, setIsSimulating] = useState(false);
@@ -955,6 +1316,29 @@ export function SimForgeWorkbench() {
     const base = Math.max(0.05, skullOnReferenceResult.meanDisplacementMm);
     return biomechResult.meanDisplacementMm / base;
   }, [biomechResult.meanDisplacementMm, skullOnReferenceResult.meanDisplacementMm]);
+
+  const pathologyResult = useMemo(
+    () =>
+      solvePathologyHomeostasis({
+        pathologyId,
+        progression: pathologyProgression,
+        chronicityMonths: pathologyChronicityMonths,
+        edemaFactor: pathologyEdemaFactor,
+        meanArterialPressureMmHg: pathologyMapMmHg,
+      }),
+    [
+      pathologyChronicityMonths,
+      pathologyEdemaFactor,
+      pathologyId,
+      pathologyMapMmHg,
+      pathologyProgression,
+    ],
+  );
+
+  const pathologySummary = useMemo(
+    () => buildHomeostasisSummary(pathologyResult),
+    [pathologyResult],
+  );
 
   const effectiveBrainShiftVector: Vec3 = coupleBiomechToCorridor
     ? biomechResult.gravityVector
@@ -1131,6 +1515,77 @@ export function SimForgeWorkbench() {
     setCameraPreset(preset);
     setCameraResetNonce((n) => n + 1);
   }, []);
+
+  const handleFrameLesion = useCallback(() => {
+    if (pathologyId === "none") return;
+    setActiveAnatomyPreset(null);
+    setAnatomyConfig((prev) => ({
+      ...prev,
+      showMniAtlas: true,
+      cortexOpacity: prev.cortexOpacity > 0.36 ? 0.28 : prev.cortexOpacity,
+      layers: {
+        ...prev.layers,
+        ventricles: true,
+        arteries: true,
+        cranialNerves: true,
+      },
+    }));
+    setCameraPreset("lesion");
+    setCameraResetNonce((n) => n + 1);
+  }, [pathologyId]);
+
+  const handleSelectPathology = useCallback(
+    (nextId: PathologyId) => {
+      const entry = getPathologyCatalogEntry(nextId);
+      setPathologyId(nextId);
+      setPathologyChronicityMonths(entry.defaultChronicityMonths);
+      setPathologyEdemaFactor(entry.defaultEdemaFactor);
+      if (nextId !== "none") {
+        setPathologyProgression((prev) => (prev < 0.15 ? 0.55 : prev));
+        setActiveAnatomyPreset(null);
+        setAnatomyConfig((prev) => ({
+          ...prev,
+          showMniAtlas: true,
+          cortexOpacity: prev.cortexOpacity > 0.4 ? 0.28 : prev.cortexOpacity,
+          layers: {
+            ...prev.layers,
+            ventricles: true,
+            arteries: true,
+            cranialNerves: true,
+          },
+        }));
+        setCameraPreset("lesion");
+        setCameraResetNonce((n) => n + 1);
+        appendTrace(
+          "info",
+          `Loaded Pathology: ${entry.shortName}`,
+          `${entry.primaryMechanism} (anchor [${entry.anchorSim3dMm.join(", ")}] mm).`,
+        );
+      }
+    },
+    [appendTrace],
+  );
+
+  const handleApplyHomeostasisAB = useCallback(
+    (modeAB: "chronic" | "acute") => {
+      if (pathologyId === "none") {
+        setPathologyId("intraventricular_tumor");
+        setPathologyProgression(0.65);
+        setPathologyEdemaFactor(0.55);
+        setActiveAnatomyPreset(null);
+        setAnatomyConfig((prev) => ({
+          ...prev,
+          showMniAtlas: true,
+          cortexOpacity: prev.cortexOpacity > 0.4 ? 0.28 : prev.cortexOpacity,
+          layers: { ...prev.layers, ventricles: true, arteries: true },
+        }));
+        setCameraPreset("lesion");
+        setCameraResetNonce((n) => n + 1);
+      }
+      setPathologyChronicityMonths(modeAB === "chronic" ? 48 : 2);
+    },
+    [pathologyId],
+  );
 
   const handleApplyAnatomyPreset = useCallback((preset: AnatomyPresetDef) => {
     setActiveAnatomyPreset(preset.id);
@@ -1828,6 +2283,9 @@ export function SimForgeWorkbench() {
           biomechPhysicsMask={biomechPhysicsMask}
           showShiftVectors={showShiftVectors}
           showGhostAura={showGhostAura}
+          pathologyResult={pathologyResult}
+          pathologyProgression={pathologyProgression}
+          pathologyEdema={pathologyEdemaFactor}
         />
       </div>
 
@@ -1916,12 +2374,19 @@ export function SimForgeWorkbench() {
                 ["lateral", "Lateral"],
                 ["superior", "Superior"],
                 ["corridor", "Corridor"],
-              ] as const
+                ...(pathologyId !== "none"
+                  ? ([["lesion", "Lesion"]] as const)
+                  : []),
+              ] as ReadonlyArray<readonly [CameraPreset, string]>
             ).map(([presetId, label]) => (
               <button
                 key={presetId}
                 type="button"
-                onClick={() => handleSelectCameraPreset(presetId)}
+                onClick={() =>
+                  presetId === "lesion"
+                    ? handleFrameLesion()
+                    : handleSelectCameraPreset(presetId)
+                }
                 className={`rounded px-2 py-0.5 text-[11px] font-medium transition ${
                   cameraPreset === presetId
                     ? "bg-slate-800 text-white ring-1 ring-slate-600"
@@ -2127,13 +2592,13 @@ export function SimForgeWorkbench() {
         </button>
 
         {drawerOpen && (
-          <aside className="pointer-events-auto flex max-h-full w-[372px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
-            {/* Drawer Tab Header (4 crisp single-row tabs) */}
-            <div className="grid grid-cols-4 gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
+          <aside className="pointer-events-auto flex max-h-full w-[392px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
+            {/* Drawer Tab Header (5 crisp single-row icon+label tabs) */}
+            <div className="grid grid-cols-5 gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
               <button
                 type="button"
                 onClick={() => handleSelectTab("physics")}
-                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
                   activeTab === "physics"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
@@ -2145,7 +2610,7 @@ export function SimForgeWorkbench() {
               <button
                 type="button"
                 onClick={() => handleSelectTab("anatomy")}
-                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
                   activeTab === "anatomy"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
@@ -2157,7 +2622,7 @@ export function SimForgeWorkbench() {
               <button
                 type="button"
                 onClick={() => handleSelectTab("biomech")}
-                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
                   activeTab === "biomech"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
@@ -2168,8 +2633,20 @@ export function SimForgeWorkbench() {
               </button>
               <button
                 type="button"
+                onClick={() => handleSelectTab("pathology")}
+                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
+                  activeTab === "pathology"
+                    ? "bg-slate-800 text-white shadow"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Brain className="h-3 w-3 shrink-0 text-fuchsia-400" />
+                <span>Pathology</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => handleSelectTab("gemini")}
-                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
                   activeTab === "gemini"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
@@ -3160,6 +3637,564 @@ export function SimForgeWorkbench() {
                       </table>
                     </div>
                   </div>
+                </>
+              ) : activeTab === "pathology" ? (
+                <>
+                  {/* 1. 5-Mode Selector Cards + Frame Lesion Camera Button */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        <Brain className="h-3 w-3 text-fuchsia-400" />
+                        Neuropathology Mode ({PATHOLOGY_CATALOG.length})
+                      </span>
+                      <button
+                        type="button"
+                        disabled={pathologyId === "none"}
+                        onClick={handleFrameLesion}
+                        className="flex items-center gap-1 rounded-md border border-fuchsia-400/50 bg-fuchsia-500/15 px-2 py-0.5 text-[10px] font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Crosshair className="h-3 w-3" />
+                        Frame Lesion
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {PATHOLOGY_SELECTOR_CARDS.map((card, idx) => {
+                        const isActive = pathologyId === card.id;
+                        const spanFull = idx === 0;
+                        return (
+                          <button
+                            key={card.id}
+                            type="button"
+                            onClick={() => handleSelectPathology(card.id)}
+                            className={`rounded-lg border px-2 py-1.5 text-left transition ${
+                              spanFull ? "col-span-2" : ""
+                            } ${
+                              isActive
+                                ? "border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-100 shadow"
+                                : "border-slate-800/90 bg-slate-900/65 text-slate-200 hover:border-slate-700 hover:bg-slate-900"
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 text-[10.5px] font-semibold leading-tight">
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full ring-1 ring-white/25"
+                                style={{ backgroundColor: card.accent }}
+                              />
+                              <span className="truncate">{card.label}</span>
+                            </div>
+                            <div className="mt-0.5 truncate pl-3.5 text-[9px] text-slate-400">
+                              {card.subtitle}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 2. Quick Homeostasis A/B Comparison Buttons */}
+                  <div className="space-y-1.5 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span>Langfitt Knee A/B Flip</span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        Same mass · Δt flip
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleApplyHomeostasisAB("chronic")}
+                        className={`rounded-lg border px-2 py-1.5 text-left text-[10px] font-semibold transition ${
+                          pathologyId !== "none" &&
+                          pathologyChronicityMonths >= 42
+                            ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-100"
+                            : "border-emerald-500/35 bg-emerald-950/25 text-emerald-200 hover:bg-emerald-500/20"
+                        }`}
+                      >
+                        <div>Chronic Compensated (48m)</div>
+                        <div className="text-[9px] font-normal text-emerald-300/80">
+                          High CSF/venous buffering
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleApplyHomeostasisAB("acute")}
+                        className={`rounded-lg border px-2 py-1.5 text-left text-[10px] font-semibold transition ${
+                          pathologyId !== "none" &&
+                          pathologyChronicityMonths <= 4
+                            ? "border-rose-400/60 bg-rose-500/20 text-rose-100"
+                            : "border-rose-500/35 bg-rose-950/25 text-rose-200 hover:bg-rose-500/20"
+                        }`}
+                      >
+                        <div>Acute Decompensating (2m)</div>
+                        <div className="text-[9px] font-normal text-rose-300/80">
+                          Steep elastance · ICP spike
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 3. Interactive Pathology & Hemodynamic Sliders */}
+                  <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                    <SliderRow
+                      id="slider-pathology-progression"
+                      label="Progression / Growth"
+                      value={Math.round(pathologyProgression * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      disabled={pathologyId === "none"}
+                      onChange={(pct) => setPathologyProgression(pct / 100)}
+                    />
+                    <SliderRow
+                      id="slider-pathology-chronicity"
+                      label="Chronicity (Adaptation Window)"
+                      value={pathologyChronicityMonths}
+                      min={1}
+                      max={60}
+                      step={1}
+                      unit=" mo"
+                      disabled={pathologyId === "none"}
+                      onChange={setPathologyChronicityMonths}
+                    />
+                    <SliderRow
+                      id="slider-pathology-edema"
+                      label="Perilesional Edema"
+                      value={Math.round(pathologyEdemaFactor * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      disabled={pathologyId === "none"}
+                      onChange={(pct) => setPathologyEdemaFactor(pct / 100)}
+                    />
+                    <SliderRow
+                      id="slider-pathology-map"
+                      label="Mean Arterial Pressure (MAP)"
+                      value={pathologyMapMmHg}
+                      min={65}
+                      max={120}
+                      step={1}
+                      unit=" mmHg"
+                      onChange={setPathologyMapMmHg}
+                    />
+                  </div>
+
+                  {/* 4. Interactive SVG Langfitt Pressure-Volume Compliance Curve */}
+                  <div className="space-y-1.5 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span>Langfitt Pressure-Volume Curve</span>
+                      <span className="font-mono text-[9px] text-cyan-300">
+                        E={pathologyResult.elastancePerMl.toFixed(3)} /mL
+                      </span>
+                    </div>
+                    <LangfittCurveSvg result={pathologyResult} />
+                  </div>
+
+                  {/* 5. Homeostasis Status Badge & Monro-Kellie Volume Budget */}
+                  {(() => {
+                    const tone = homeostasisTone(
+                      pathologyResult.homeostasisState,
+                    );
+                    const totalLoad = pathologyResult.totalVolumeLoadMl;
+                    const budgetDenom = Math.max(0.01, totalLoad);
+                    const csfPct =
+                      totalLoad > 0.01
+                        ? (pathologyResult.csfCompensatedMl / budgetDenom) * 100
+                        : 0;
+                    const venPct =
+                      totalLoad > 0.01
+                        ? (pathologyResult.venousCompensatedMl / budgetDenom) *
+                          100
+                        : 0;
+                    const uncompPct =
+                      totalLoad > 0.01
+                        ? (pathologyResult.uncompensatedVolumeMl /
+                            budgetDenom) *
+                          100
+                        : 0;
+
+                    return (
+                      <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                            Monro-Kellie Homeostasis
+                          </span>
+                          <span
+                            className={`rounded border px-2 py-0.5 font-mono text-[9.5px] font-bold tracking-wider ${tone.pill}`}
+                          >
+                            {pathologyResult.homeostasisState}
+                          </span>
+                        </div>
+
+                        {/* 4-KPI Homeostasis Row */}
+                        <div className="grid grid-cols-4 gap-1 font-mono text-[10px]">
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              ICP
+                            </div>
+                            <div className={`mt-0.5 text-[11px] font-bold ${tone.text}`}>
+                              {pathologyResult.equilibriumIcpMmHg.toFixed(1)}
+                            </div>
+                            <div className="text-[8px] text-slate-500">mmHg</div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              CPP
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[11px] font-bold ${
+                                pathologyResult.cppMmHg >= 65
+                                  ? "text-emerald-300"
+                                  : pathologyResult.cppMmHg >= 50
+                                    ? "text-amber-300"
+                                    : "text-rose-300"
+                              }`}
+                            >
+                              {pathologyResult.cppMmHg.toFixed(0)}
+                            </div>
+                            <div className="text-[8px] text-slate-500">mmHg</div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              Reserve
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[11px] font-bold ${
+                                pathologyResult.complianceReservePct >= 45
+                                  ? "text-emerald-300"
+                                  : pathologyResult.complianceReservePct >= 20
+                                    ? "text-amber-300"
+                                    : "text-rose-300"
+                              }`}
+                            >
+                              {pathologyResult.complianceReservePct.toFixed(0)}%
+                            </div>
+                            <div className="text-[8px] text-slate-500">Compl</div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              CVR
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[11px] font-bold ${
+                                pathologyResult.cerebrovascularReservePct >= 45
+                                  ? "text-cyan-300"
+                                  : pathologyResult.cerebrovascularReservePct >=
+                                      20
+                                    ? "text-amber-300"
+                                    : "text-rose-300"
+                              }`}
+                            >
+                              {pathologyResult.cerebrovascularReservePct.toFixed(
+                                0,
+                              )}
+                              %
+                            </div>
+                            <div className="text-[8px] text-slate-500">Vasc</div>
+                          </div>
+                        </div>
+
+                        {/* Stacked Monro-Kellie Volume Budget Bar */}
+                        <div className="space-y-1.5 rounded-lg border border-slate-800/85 bg-slate-900/55 p-2">
+                          <div className="flex items-center justify-between font-mono text-[9.5px]">
+                            <span className="text-slate-300">
+                              Volume Budget (ΔV)
+                            </span>
+                            <span className="font-semibold text-cyan-200">
+                              {totalLoad.toFixed(1)} mL total
+                            </span>
+                          </div>
+                          <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                            {csfPct > 0 && (
+                              <div
+                                className="h-full bg-sky-400 transition-all duration-150"
+                                style={{ width: `${csfPct}%` }}
+                                title={`CSF Displaced: ${pathologyResult.csfCompensatedMl.toFixed(1)} mL`}
+                              />
+                            )}
+                            {venPct > 0 && (
+                              <div
+                                className="h-full bg-indigo-400 transition-all duration-150"
+                                style={{ width: `${venPct}%` }}
+                                title={`Venous Capacitance: ${pathologyResult.venousCompensatedMl.toFixed(1)} mL`}
+                              />
+                            )}
+                            {uncompPct > 0 && (
+                              <div
+                                className="h-full bg-rose-500 transition-all duration-150"
+                                style={{ width: `${uncompPct}%` }}
+                                title={`Uncompensated Load: ${pathologyResult.uncompensatedVolumeMl.toFixed(1)} mL`}
+                              />
+                            )}
+                          </div>
+                          <div className="grid grid-cols-3 gap-1 font-mono text-[9px]">
+                            <div className="flex items-center gap-1 text-sky-300">
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
+                              <span className="truncate">
+                                CSF {pathologyResult.csfCompensatedMl.toFixed(1)}
+                                mL
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 text-indigo-300">
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-400" />
+                              <span className="truncate">
+                                Ven{" "}
+                                {pathologyResult.venousCompensatedMl.toFixed(1)}
+                                mL
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 text-rose-300">
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500" />
+                              <span className="truncate">
+                                Unc{" "}
+                                {pathologyResult.uncompensatedVolumeMl.toFixed(
+                                  1,
+                                )}
+                                mL
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Pathology-Specific Callout Grid */}
+                        <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+                          {pathologyResult.pathologyId ===
+                          "tuberculum_meningioma" ? (
+                            <>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Chiasm Elevation
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-amber-300">
+                                  ↑{" "}
+                                  {pathologyResult.opticChiasmElevationMm.toFixed(
+                                    1,
+                                  )}{" "}
+                                  mm
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  ACA Displacement
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-fuchsia-300">
+                                  {pathologyResult.vascularDisplacementMm.toFixed(
+                                    1,
+                                  )}{" "}
+                                  mm
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Tumor Vol / Ø
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-slate-100">
+                                  {pathologyResult.lesionVolumeMl.toFixed(1)}mL ·{" "}
+                                  {(pathologyResult.lesionRadiusMm * 2).toFixed(
+                                    1,
+                                  )}
+                                  mm
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Vasogenic Edema
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-sky-300">
+                                  {pathologyResult.edemaVolumeMl.toFixed(1)} mL
+                                </div>
+                              </div>
+                            </>
+                          ) : pathologyResult.pathologyId ===
+                            "intraventricular_tumor" ? (
+                            <>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Monro Obstruction
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-rose-300">
+                                  {pathologyResult.monroObstructionPct.toFixed(
+                                    0,
+                                  )}
+                                  %
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Ventricle Scale
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-sky-300">
+                                  {pathologyResult.ventricularScaleFactor.toFixed(
+                                    2,
+                                  )}
+                                  ×
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Hydrocephalus Vol
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-cyan-300">
+                                  {pathologyResult.hydrocephalusVolumeMl.toFixed(
+                                    1,
+                                  )}{" "}
+                                  mL
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Added Midline Shift
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-amber-300">
+                                  +
+                                  {pathologyResult.midlineShiftAddedMm.toFixed(
+                                    1,
+                                  )}{" "}
+                                  mm
+                                </div>
+                              </div>
+                            </>
+                          ) : pathologyResult.pathologyId ===
+                            "acoma_aneurysm" ? (
+                            <>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Dome / Neck
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-rose-300">
+                                  {pathologyResult.aneurysmDomeDiameterMm.toFixed(
+                                    1,
+                                  )}{" "}
+                                  / {pathologyResult.aneurysmNeckMm.toFixed(1)}mm
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Aspect Ratio
+                                </div>
+                                <div
+                                  className={`mt-0.5 text-[11px] font-semibold ${
+                                    pathologyResult.aneurysmAspectRatio > 2.2
+                                      ? "text-rose-300"
+                                      : pathologyResult.aneurysmAspectRatio >
+                                          1.6
+                                        ? "text-amber-300"
+                                        : "text-emerald-300"
+                                  }`}
+                                >
+                                  {pathologyResult.aneurysmAspectRatio.toFixed(
+                                    2,
+                                  )}
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Laplace Wall Stress
+                                </div>
+                                <div
+                                  className={`mt-0.5 text-[11px] font-semibold ${
+                                    pathologyResult.aneurysmWallStressKpa > 300
+                                      ? "text-rose-300"
+                                      : pathologyResult.aneurysmWallStressKpa >
+                                          150
+                                        ? "text-amber-300"
+                                        : "text-emerald-300"
+                                  }`}
+                                >
+                                  {pathologyResult.aneurysmWallStressKpa.toFixed(
+                                    0,
+                                  )}{" "}
+                                  kPa
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Chiasm / ACA Disp
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-slate-200">
+                                  {pathologyResult.opticChiasmElevationMm.toFixed(
+                                    1,
+                                  )}{" "}
+                                  /{" "}
+                                  {pathologyResult.vascularDisplacementMm.toFixed(
+                                    1,
+                                  )}
+                                  mm
+                                </div>
+                              </div>
+                            </>
+                          ) : pathologyResult.pathologyId ===
+                            "moyamoya_vasculopathy" ? (
+                            <>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  ICA Stenosis
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-rose-300">
+                                  {pathologyResult.stenosisPct.toFixed(0)}%
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Collateral Recruit
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-amber-300">
+                                  {pathologyResult.collateralRecruitmentPct.toFixed(
+                                    0,
+                                  )}
+                                  %
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Poiseuille r⁴ Flow
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-cyan-300">
+                                  {(
+                                    pathologyResult.poiseuilleConductance * 100
+                                  ).toFixed(1)}
+                                  %
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Ischemic Edema
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-sky-300">
+                                  {pathologyResult.edemaVolumeMl.toFixed(1)} mL
+                                </div>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  CSF Buffer Cap
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-sky-300">
+                                  {pathologyResult.capCsfMl.toFixed(1)} mL
+                                </div>
+                              </div>
+                              <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                                <div className="text-[8.5px] uppercase text-slate-400">
+                                  Venous Buffer Cap
+                                </div>
+                                <div className="mt-0.5 text-[11px] font-semibold text-indigo-300">
+                                  {pathologyResult.capVenMl.toFixed(1)} mL
+                                </div>
+                              </div>
+                            </>
+                          )}
+                        </div>
+
+                        {/* Homeostasis Summary */}
+                        <div className="rounded-lg border border-slate-800/80 bg-slate-900/60 p-2.5 text-[10.5px] leading-relaxed text-slate-300">
+                          {pathologySummary}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </>
               ) : (
                 <>

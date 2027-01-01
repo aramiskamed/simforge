@@ -307,6 +307,110 @@ pub fn sim_blood_solve_biomech(
     1u32
 }
 
+/// Write a `PathologySummary` into a caller-provided flat `[f64]` output slice (len >= 20):
+///   [0]  lesion_volume_ml
+///   [1]  edema_volume_ml
+///   [2]  hydrocephalus_volume_ml
+///   [3]  total_volume_load_ml
+///   [4]  csf_compensated_ml
+///   [5]  venous_compensated_ml
+///   [6]  uncompensated_volume_ml
+///   [7]  equilibrium_icp_mmhg
+///   [8]  cpp_mmhg
+///   [9]  compliance_reserve_pct
+///   [10] homeostasis_code (0=COMPENSATED, 1=BORDERLINE, 2=DECOMPENSATING)
+///   [11] lesion_radius_mm
+///   [12] monro_obstruction_pct
+///   [13] ventricular_scale_factor
+///   [14] midline_shift_added_mm
+///   [15] optic_chiasm_elevation_mm
+///   [16] vascular_displacement_mm
+///   [17] aneurysm_wall_stress_kpa
+///   [18] cerebrovascular_reserve_pct
+///   [19] collateral_recruitment_pct
+priv fn write_pathology_metrics_out(summary: PathologySummary, mut out_metrics: [f64]) {
+    if out_metrics.len() >= PATHOLOGY_METRIC_COUNT {
+        out_metrics[0u64] = summary.lesion_volume_ml
+        out_metrics[1u64] = summary.edema_volume_ml
+        out_metrics[2u64] = summary.hydrocephalus_volume_ml
+        out_metrics[3u64] = summary.total_volume_load_ml
+        out_metrics[4u64] = summary.csf_compensated_ml
+        out_metrics[5u64] = summary.venous_compensated_ml
+        out_metrics[6u64] = summary.uncompensated_volume_ml
+        out_metrics[7u64] = summary.equilibrium_icp_mmhg
+        out_metrics[8u64] = summary.cpp_mmhg
+        out_metrics[9u64] = summary.compliance_reserve_pct
+        out_metrics[10u64] = summary.homeostasis_code.to_f64()
+        out_metrics[11u64] = summary.lesion_radius_mm
+        out_metrics[12u64] = summary.monro_obstruction_pct
+        out_metrics[13u64] = summary.ventricular_scale_factor
+        out_metrics[14u64] = summary.midline_shift_added_mm
+        out_metrics[15u64] = summary.optic_chiasm_elevation_mm
+        out_metrics[16u64] = summary.vascular_displacement_mm
+        out_metrics[17u64] = summary.aneurysm_wall_stress_kpa
+        out_metrics[18u64] = summary.cerebrovascular_reserve_pct
+        out_metrics[19u64] = summary.collateral_recruitment_pct
+    }
+}
+
+/// WebAssembly / C-ABI export: Stage 4 Neuropathology & Intracranial Homeostasis Solver
+/// (Monro-Kellie compensation + Langfitt exponential pressure-volume curve).
+/// Writes 20 scalar telemetry metrics into `out_metrics[0..20]` and the 25-point
+/// Langfitt ICP curve (`0..60 mL` in `2.5 mL` steps) into `out_langfitt_icp[0..25]`.
+/// Returns `1u32` on success.
+@export("sim_blood_solve_pathology")
+pub fn sim_blood_solve_pathology(
+    pathology_code: u32,
+    progression: f64,
+    chronicity_months: f64,
+    edema_factor: f64,
+    map_mmhg: f64,
+    mut out_metrics: [f64],
+    mut out_langfitt_icp: [f64],
+) -> u32 {
+    let safe_code: u32 = if pathology_code <= 4u32 { pathology_code } else { 0u32 }
+    let clamped_p: f64 = if progression < 0.0 {
+        0.0
+    } else if progression > 1.0 {
+        1.0
+    } else {
+        progression
+    }
+    let clamped_chron: f64 = if chronicity_months < 1.0 {
+        1.0
+    } else if chronicity_months > 60.0 {
+        60.0
+    } else {
+        chronicity_months
+    }
+    let clamped_edema: f64 = if edema_factor < 0.0 {
+        0.0
+    } else if edema_factor > 1.0 {
+        1.0
+    } else {
+        edema_factor
+    }
+    let clamped_map: f64 = if map_mmhg < 65.0 {
+        65.0
+    } else if map_mmhg > 120.0 {
+        120.0
+    } else {
+        map_mmhg
+    }
+
+    let cfg = PathologyConfig {
+        pathology_code: PathologyCode(safe_code),
+        progression: UnitInterval(clamped_p),
+        chronicity_months: ChronicityMonths(clamped_chron),
+        edema_factor: UnitInterval(clamped_edema),
+        map_mmhg: MapMmHg(clamped_map),
+    }
+
+    let summary = solve_pathology_homeostasis(cfg, mut out_langfitt_icp)
+    write_pathology_metrics_out(summary, mut out_metrics)
+    1u32
+}
+
 /// Keep-alive entry root for `blood build sim_blood.wasm_root --emit cdylib --target wasm32-unknown-unknown`.
 @export("sim_blood_wasm_root")
 pub fn wasm_root(flag: u32) -> u32 {
@@ -326,6 +430,9 @@ pub fn wasm_root(flag: u32) -> u32 {
         let bio_metrics: [f64; 18] = [0.0; 18]
         let bio_disp: [f64; 108] = [0.0; 108]
         let _ = sim_blood_solve_biomech(0.0, 0.0, 0.35, 1.8, BIOMECH_PHYS_ALL, mut bio_metrics, mut bio_disp)
+        let path_metrics: [f64; 20] = [0.0; 20]
+        let path_langfitt: [f64; 25] = [0.0; 25]
+        let _ = sim_blood_solve_pathology(1u32, 0.5, 12.0, 0.5, 90.0, mut path_metrics, mut path_langfitt)
     }
     0x5349_4d46u32
 }

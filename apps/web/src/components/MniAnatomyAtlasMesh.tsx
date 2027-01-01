@@ -116,6 +116,8 @@ export interface MniAnatomyAtlasMeshProps {
   ghostPhysicsMask?: number;
   /** Render subtle wireframe containment halos for hidden mechanically-active vault/dura. */
   showGhostAura?: boolean;
+  /** Ventricular dilation scale factor (1.0 = normal; >1.0 = obstructive hydrocephalus). */
+  ventricularScaleFactor?: number;
 }
 
 const NODE_TO_VISIBILITY_KEY: Record<
@@ -404,6 +406,7 @@ function MniAnatomyAtlasContent({
   physicsMask,
   ghostPhysicsMask,
   showGhostAura = true,
+  ventricularScaleFactor = 1.0,
 }: MniAnatomyAtlasMeshProps) {
   const gltf = useGLTF(MNI152_GLB_URL);
 
@@ -601,6 +604,26 @@ function MniAnatomyAtlasContent({
     const visKey = NODE_TO_VISIBILITY_KEY[name];
     const isCortex = name === "cortex_left" || name === "cortex_right";
     const visible = layers[visKey] && !(isCortex && isCortexZero);
+
+    // Obstructive hydrocephalus: dilate lateral ventricles smoothly around ventricular centroid [0, 5, -14]
+    if (name === "ventricles" && ventricularScaleFactor > 1.005) {
+      const s = ventricularScaleFactor;
+      const cx = 0;
+      const cy = 5;
+      const cz = -14;
+      return (
+        <mesh
+          key={name}
+          name={name}
+          geometry={geometry}
+          material={materials[name]}
+          visible={visible}
+          renderOrder={getRenderOrder(name)}
+          position={[cx * (1 - s), cy * (1 - s), cz * (1 - s)]}
+          scale={[s, s, s]}
+        />
+      );
+    }
 
     return (
       <mesh

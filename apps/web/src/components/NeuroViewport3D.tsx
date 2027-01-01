@@ -15,6 +15,7 @@ import type {
   AvoidanceStructure,
   BiomechResult,
   MonteCarloResult,
+  PathologyHomeostasisResult,
   StructureCategory,
   SyntheticPhantom,
   Vec3,
@@ -29,6 +30,7 @@ import {
   type MniAnatomyLayerVisibility,
   type MniClippingConfig,
 } from "@/components/MniAnatomyAtlasMesh";
+import { PathologyMesh3D } from "@/components/PathologyMesh3D";
 
 export {
   DEFAULT_ANATOMY_CONFIG,
@@ -40,7 +42,12 @@ export {
   type MniClippingConfig,
 };
 
-export type CameraPreset = "anterior" | "lateral" | "superior" | "corridor";
+export type CameraPreset =
+  | "anterior"
+  | "lateral"
+  | "superior"
+  | "corridor"
+  | "lesion";
 export type SimulationMode = "deterministic" | "stochastic";
 
 export interface NeuroViewport3DHandle {
@@ -65,6 +72,9 @@ export interface NeuroViewport3DProps {
   biomechPhysicsMask?: number;
   showShiftVectors?: boolean;
   showGhostAura?: boolean;
+  pathologyResult?: PathologyHomeostasisResult | null;
+  pathologyProgression?: number;
+  pathologyEdema?: number;
 }
 
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
@@ -80,6 +90,7 @@ function computeCameraPose(
   preset: CameraPreset,
   entryPoint: Vec3,
   targetPoint: Vec3,
+  lesionAnchor?: Vec3 | null,
 ): { position: THREE.Vector3; target: THREE.Vector3 } {
   const entryVec = new THREE.Vector3(...entryPoint);
   const targetVec = new THREE.Vector3(...targetPoint);
@@ -101,6 +112,17 @@ function computeCameraPose(
         position: new THREE.Vector3(0, 290, 24),
         target: new THREE.Vector3(0, 6, -14),
       };
+    case "lesion": {
+      const anchor = lesionAnchor
+        ? new THREE.Vector3(...lesionAnchor)
+        : new THREE.Vector3(0, 0, 0);
+      // ~115 mm oblique anterior-superior framing around active lesion anchor
+      const obliqueOffset = new THREE.Vector3(41, 39, 100);
+      return {
+        position: anchor.clone().add(obliqueOffset),
+        target: anchor,
+      };
+    }
     case "corridor": {
       const corridorDir = entryVec.clone().sub(targetVec).normalize();
       const sideAxis = new THREE.Vector3()
@@ -884,12 +906,14 @@ function CameraControllerAndSnapshot({
   cameraResetNonce,
   entryPoint,
   targetPoint,
+  lesionAnchor,
   snapshotFnRef,
 }: {
   cameraPreset: CameraPreset;
   cameraResetNonce: number;
   entryPoint: Vec3;
   targetPoint: Vec3;
+  lesionAnchor?: Vec3 | null;
   snapshotFnRef: React.MutableRefObject<(() => string | null) | null>;
 }) {
   const { camera, gl, scene } = useThree();
@@ -913,7 +937,12 @@ function CameraControllerAndSnapshot({
   }, [camera, gl, scene, snapshotFnRef]);
 
   useEffect(() => {
-    const pose = computeCameraPose(cameraPreset, entryPoint, targetPoint);
+    const pose = computeCameraPose(
+      cameraPreset,
+      entryPoint,
+      targetPoint,
+      lesionAnchor,
+    );
     desiredPosRef.current.copy(pose.position);
     desiredTargetRef.current.copy(pose.target);
     animatingRef.current = true;
@@ -949,7 +978,7 @@ function CameraControllerAndSnapshot({
       makeDefault
       enableDamping
       dampingFactor={0.07}
-      minDistance={75}
+      minDistance={45}
       maxDistance={460}
       onStart={() => {
         animatingRef.current = false;
@@ -980,6 +1009,9 @@ export const NeuroViewport3D = forwardRef<
     biomechPhysicsMask,
     showShiftVectors = false,
     showGhostAura = true,
+    pathologyResult = null,
+    pathologyProgression,
+    pathologyEdema,
   },
   ref,
 ) {
@@ -987,6 +1019,49 @@ export const NeuroViewport3D = forwardRef<
   const resolvedAnatomy = anatomyConfig ?? DEFAULT_ANATOMY_CONFIG;
   const showParametric =
     resolvedAnatomy.showParametricOverlay || !resolvedAnatomy.showMniAtlas;
+
+  // Persistent 3-axis clipping planes synchronized with MniAnatomyAtlasMesh for pathology meshes
+  const pathologyClippingPlanes = useMemo(
+    () => ({
+      sagittal: new THREE.Plane(new THREE.Vector3(-1, 0, 0), 80),
+      axial: new THREE.Plane(new THREE.Vector3(0, -1, 0), 90),
+      coronal: new THREE.Plane(new THREE.Vector3(0, 0, -1), 80),
+    }),
+    [],
+  );
+
+  const activePathologyClipPlanes = useMemo(() => {
+    pathologyClippingPlanes.sagittal.constant = resolvedAnatomy.clipping.sagittalX;
+    pathologyClippingPlanes.axial.constant = resolvedAnatomy.clipping.axialZ;
+    pathologyClippingPlanes.coronal.constant = resolvedAnatomy.clipping.coronalY;
+    return resolvedAnatomy.clipping.enabled
+      ? [
+          pathologyClippingPlanes.sagittal,
+          pathologyClippingPlanes.axial,
+          pathologyClippingPlanes.coronal,
+        ]
+      : [];
+  }, [
+    pathologyClippingPlanes,
+    resolvedAnatomy.clipping.axialZ,
+    resolvedAnatomy.clipping.coronalY,
+    resolvedAnatomy.clipping.enabled,
+    resolvedAnatomy.clipping.sagittalX,
+  ]);
+
+  const parenchymalShiftPosition: [number, number, number] =
+    biomechResult?.bulkShiftVectorMm
+      ? [
+          biomechResult.bulkShiftVectorMm[0],
+          biomechResult.bulkShiftVectorMm[1],
+          biomechResult.bulkShiftVectorMm[2],
+        ]
+      : [0, 0, 0];
+
+  const activeLesionAnchor: Vec3 | null =
+    pathologyResult && pathologyResult.pathologyId !== "none"
+      ? pathologyResult.anchorSim3dMm
+      : null;
 
   useImperativeHandle(
     ref,
@@ -1052,7 +1127,7 @@ export const NeuroViewport3D = forwardRef<
           position={[0, -76, -14]}
         />
 
-        {/* Stage 2 + Stage 3: High-Fidelity 16-Layer MNI152 Atlas + Ghost Physics + Live Parenchymal Shift */}
+        {/* Stage 2 + Stage 3 + Stage 4: High-Fidelity 16-Layer MNI152 Atlas + Ghost Physics + Live Parenchymal Shift + Hydrocephalus Dilation */}
         {resolvedAnatomy.showMniAtlas && (
           <MniAnatomyAtlasMesh
             layers={resolvedAnatomy.layers}
@@ -1062,7 +1137,26 @@ export const NeuroViewport3D = forwardRef<
             csfEffacementPct={biomechResult?.csfCisternEffacementPct}
             physicsMask={biomechPhysicsMask}
             showGhostAura={showGhostAura}
+            ventricularScaleFactor={pathologyResult?.ventricularScaleFactor}
           />
+        )}
+
+        {/* Stage 4: 3D Neuropathology Renderer inside mobile parenchyma group (moves naturally with Biomech shift) */}
+        {pathologyResult && pathologyResult.pathologyId !== "none" && (
+          <group
+            name="pathology-mobile-parenchyma"
+            position={parenchymalShiftPosition}
+          >
+            <PathologyMesh3D
+              result={pathologyResult}
+              progression={
+                pathologyProgression ?? pathologyResult.params.progression
+              }
+              edemaFactor={pathologyEdema ?? pathologyResult.params.edemaFactor}
+              clippingPlanes={activePathologyClipPlanes}
+              showLabels={showLabels}
+            />
+          </group>
         )}
 
         {/* Stage 3: Live 36-Node Monro-Kellie XPBD Displacement Vectors & Gravity Compass */}
@@ -1115,6 +1209,7 @@ export const NeuroViewport3D = forwardRef<
           cameraResetNonce={cameraResetNonce}
           entryPoint={entryPoint}
           targetPoint={targetPoint}
+          lesionAnchor={activeLesionAnchor}
           snapshotFnRef={snapshotFnRef}
         />
       </Canvas>

@@ -1,0 +1,344 @@
+namespace sim_blood
+
+/// Canonical Stage 4 pathology catalog codes (shared verbatim with `@simforge/sim-core-ts`).
+pub const PATHOLOGY_CODE_NONE: u32 = 0u32
+pub const PATHOLOGY_CODE_TUBERCULUM_MENINGIOMA: u32 = 1u32
+pub const PATHOLOGY_CODE_INTRAVENTRICULAR_TUMOR: u32 = 2u32
+pub const PATHOLOGY_CODE_ACOMA_ANEURYSM: u32 = 3u32
+pub const PATHOLOGY_CODE_MOYAMOYA_VASCULOPATHY: u32 = 4u32
+
+pub const PATHOLOGY_METRIC_COUNT: u64 = 20u64
+pub const PATHOLOGY_LANGFITT_POINTS: u64 = 25u64
+pub const PATHOLOGY_LANGFITT_STEP_ML: f64 = 2.5
+pub const PATHOLOGY_BASELINE_ICP_MMHG: f64 = 10.0
+pub const PATHOLOGY_MAX_ICP_MMHG: f64 = 85.0
+pub const PATHOLOGY_MMHG_TO_KPA: f64 = 0.133322
+
+/// Refinement type enforcing canonical pathology catalog codes in [0, 4].
+pub type PathologyCode = u32 where self <= 4u32
+
+/// Refinement type enforcing normalized unit-interval scalars in [0.0, 1.0].
+pub type UnitInterval = f64 where self >= 0.0 && self <= 1.0
+
+/// Refinement type enforcing disease evolution chronicity in [1.0, 60.0] months.
+pub type ChronicityMonths = f64 where self >= 1.0 && self <= 60.0
+
+/// Refinement type enforcing physiological Mean Arterial Pressure in [65.0, 120.0] mmHg.
+pub type MapMmHg = f64 where self >= 65.0 && self <= 120.0
+
+/// Validated Stage 4 Neuropathology & Monro-Kellie Homeostasis input configuration.
+@derive(Copy)
+pub struct PathologyConfig {
+    pub pathology_code: PathologyCode,
+    pub progression: UnitInterval,
+    pub chronicity_months: ChronicityMonths,
+    pub edema_factor: UnitInterval,
+    pub map_mmhg: MapMmHg,
+}
+
+/// Single-point Monro-Kellie compensation + Langfitt exponential pressure-volume evaluation.
+@derive(Copy)
+pub struct LangfittPoint {
+    pub csf_compensated_ml: f64,
+    pub venous_compensated_ml: f64,
+    pub uncompensated_volume_ml: f64,
+    pub icp_mmhg: f64,
+}
+
+/// Deterministic Stage 4 clinical-engineering neuropathology & homeostasis telemetry.
+/// Kept affine (non-Copy) per `blood lint[large_copy_struct]`.
+pub struct PathologySummary {
+    pub pathology_code: u32,
+    pub lesion_volume_ml: f64,
+    pub edema_volume_ml: f64,
+    pub hydrocephalus_volume_ml: f64,
+    pub total_volume_load_ml: f64,
+    pub cap_csf_ml: f64,
+    pub cap_ven_ml: f64,
+    pub csf_compensated_ml: f64,
+    pub venous_compensated_ml: f64,
+    pub uncompensated_volume_ml: f64,
+    pub elastance_per_ml: f64,
+    pub equilibrium_icp_mmhg: f64,
+    pub cpp_mmhg: f64,
+    pub compliance_reserve_pct: f64,
+    pub homeostasis_code: u32,
+    pub lesion_radius_mm: f64,
+    pub monro_obstruction_pct: f64,
+    pub ventricular_scale_factor: f64,
+    pub midline_shift_added_mm: f64,
+    pub optic_chiasm_elevation_mm: f64,
+    pub vascular_displacement_mm: f64,
+    pub aneurysm_dome_diameter_mm: f64,
+    pub aneurysm_neck_mm: f64,
+    pub aneurysm_aspect_ratio: f64,
+    pub aneurysm_wall_stress_kpa: f64,
+    pub stenosis_pct: f64,
+    pub poiseuille_conductance: f64,
+    pub cerebrovascular_reserve_pct: f64,
+    pub collateral_recruitment_pct: f64,
+}
+
+priv fn path_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn path_pow_nonneg(base: f64, exp: f64) -> f64 {
+    if base <= 0.0 {
+        0.0
+    } else {
+        std.f64.pow(base, exp)
+    }
+}
+
+/// Evaluate Monro-Kellie CSF/venous buffering and Langfitt exponential ICP for any
+/// added intracranial volume `volume_ml` under given compensatory capacities and elastance.
+pub fn evaluate_langfitt_equilibrium(
+    volume_ml: f64,
+    cap_csf_ml: f64,
+    cap_ven_ml: f64,
+    elastance_per_ml: f64,
+) -> LangfittPoint {
+    let v_load: f64 = if volume_ml > 0.0 { volume_ml } else { 0.0 }
+    let csf_denom: f64 = if cap_csf_ml > 1.0 { cap_csf_ml } else { 1.0 }
+    let csf_raw: f64 = cap_csf_ml * (1.0 - std.f64.exp((-0.72 * v_load) / csf_denom))
+    let csf_max: f64 = if v_load < cap_csf_ml { v_load } else { cap_csf_ml }
+    let csf_comp: f64 = if csf_raw < csf_max { csf_raw } else { csf_max }
+
+    let rem1_raw: f64 = v_load - csf_comp
+    let rem1: f64 = if rem1_raw > 0.0 { rem1_raw } else { 0.0 }
+
+    let ven_denom: f64 = if cap_ven_ml > 1.0 { cap_ven_ml } else { 1.0 }
+    let ven_raw: f64 = cap_ven_ml * (1.0 - std.f64.exp((-0.78 * rem1) / ven_denom))
+    let ven_max: f64 = if rem1 < cap_ven_ml { rem1 } else { cap_ven_ml }
+    let ven_comp: f64 = if ven_raw < ven_max { ven_raw } else { ven_max }
+
+    let uncomp_raw: f64 = v_load - csf_comp - ven_comp
+    let uncomp: f64 = if uncomp_raw > 0.0 { uncomp_raw } else { 0.0 }
+
+    let icp: f64 = path_clamp_f64(
+        PATHOLOGY_BASELINE_ICP_MMHG * std.f64.exp(elastance_per_ml * uncomp),
+        PATHOLOGY_BASELINE_ICP_MMHG,
+        PATHOLOGY_MAX_ICP_MMHG,
+    )
+
+    LangfittPoint {
+        csf_compensated_ml: csf_comp,
+        venous_compensated_ml: ven_comp,
+        uncompensated_volume_ml: uncomp,
+        icp_mmhg: icp,
+    }
+}
+
+/// Stage 4 Deterministic Neuropathology & Intracranial Homeostasis Solver
+/// (Monro-Kellie Doctrine + Langfitt Exponential Pressure-Volume Curve).
+///
+/// Writes the 25-point Langfitt pressure-volume curve (`0..60 mL` in `2.5 mL` steps)
+/// into `out_langfitt_icp` if its length is at least 25.
+/// Bit-exact / IEEE-754 parity with `@simforge/sim-core-ts` (`solvePathologyHomeostasis`).
+pub fn solve_pathology_homeostasis(
+    cfg: PathologyConfig,
+    mut out_langfitt_icp: [f64],
+) -> PathologySummary {
+    let code: u32 = cfg.pathology_code
+    let p: f64 = cfg.progression
+    let chronicity_months: f64 = cfg.chronicity_months
+    let edema_factor: f64 = cfg.edema_factor
+    let map_mmhg: f64 = cfg.map_mmhg
+
+    let chronicity_norm: f64 = path_clamp_f64((chronicity_months - 1.0) / 59.0, 0.0, 1.0)
+
+    let lesion_volume_ml: f64 = 0.0
+    let edema_volume_ml: f64 = 0.0
+    let hydrocephalus_volume_ml: f64 = 0.0
+    let lesion_radius_mm: f64 = 0.0
+    let monro_obstruction_pct: f64 = 0.0
+    let aneurysm_dome_mm: f64 = 0.0
+    let aneurysm_neck_mm: f64 = 0.0
+    let aneurysm_aspect_ratio: f64 = 0.0
+    let stenosis_pct: f64 = 0.0
+    let poiseuille_conductance: f64 = 1.0
+
+    // Stage 1: Disease-specific compartment volume loads & geometry
+    if code == PATHOLOGY_CODE_TUBERCULUM_MENINGIOMA {
+        lesion_volume_ml = 0.5 + 21.5 * path_pow_nonneg(p, 1.45)
+        lesion_radius_mm = std.f64.cbrt((3.0 * lesion_volume_ml * 1000.0) / (4.0 * std.f64.PI))
+        edema_volume_ml = lesion_volume_ml * 0.65 * edema_factor
+        hydrocephalus_volume_ml = if lesion_volume_ml > 16.0 {
+            (lesion_volume_ml - 16.0) * 0.35
+        } else {
+            0.0
+        }
+    } else if code == PATHOLOGY_CODE_INTRAVENTRICULAR_TUMOR {
+        lesion_volume_ml = 0.4 + 14.6 * path_pow_nonneg(p, 1.35)
+        lesion_radius_mm = std.f64.cbrt((3.0 * lesion_volume_ml * 1000.0) / (4.0 * std.f64.PI))
+        monro_obstruction_pct = path_clamp_f64(100.0 * path_pow_nonneg(p, 0.85), 0.0, 100.0)
+        hydrocephalus_volume_ml = 48.0 * path_pow_nonneg(p, 1.35) * (1.0 - 0.18 * chronicity_norm)
+        edema_volume_ml = (lesion_volume_ml * 0.35 + hydrocephalus_volume_ml * 0.25) * edema_factor
+    } else if code == PATHOLOGY_CODE_ACOMA_ANEURYSM {
+        aneurysm_dome_mm = 3.0 + 19.0 * p
+        aneurysm_neck_mm = 2.2 + 3.2 * path_pow_nonneg(p, 0.7)
+        aneurysm_aspect_ratio = aneurysm_dome_mm / aneurysm_neck_mm
+        lesion_radius_mm = aneurysm_dome_mm * 0.5
+        lesion_volume_ml =
+            ((4.0 / 3.0) * std.f64.PI * lesion_radius_mm * lesion_radius_mm * lesion_radius_mm) / 1000.0
+        edema_volume_ml = lesion_volume_ml * 0.4 * edema_factor
+    } else if code == PATHOLOGY_CODE_MOYAMOYA_VASCULOPATHY {
+        stenosis_pct = path_clamp_f64(15.0 + 80.0 * p, 0.0, 95.0)
+        let open_frac: f64 = (100.0 - stenosis_pct) / 100.0
+        poiseuille_conductance = open_frac * open_frac * open_frac * open_frac
+        edema_volume_ml = 4.5 * (p * p) * edema_factor
+    }
+
+    // Stage 2: Unified Monro-Kellie Compensation & Langfitt Pressure-Volume Equilibrium
+    let total_volume_load_ml: f64 = lesion_volume_ml + edema_volume_ml + hydrocephalus_volume_ml
+    let cap_csf_ml: f64 =
+        (30.0 + 24.0 * chronicity_norm) * (1.0 - 0.55 * (monro_obstruction_pct / 100.0))
+    let cap_ven_ml: f64 = 14.0 + 10.0 * chronicity_norm
+    let elastance_per_ml: f64 = 0.088 - 0.022 * chronicity_norm
+
+    let eq = evaluate_langfitt_equilibrium(total_volume_load_ml, cap_csf_ml, cap_ven_ml, elastance_per_ml)
+    let csf_compensated_ml: f64 = eq.csf_compensated_ml
+    let venous_compensated_ml: f64 = eq.venous_compensated_ml
+    let uncompensated_volume_ml: f64 = eq.uncompensated_volume_ml
+    let equilibrium_icp_mmhg: f64 = eq.icp_mmhg
+
+    let cpp_raw: f64 = map_mmhg - equilibrium_icp_mmhg
+    let cpp_mmhg: f64 = if cpp_raw > 0.0 { cpp_raw } else { 0.0 }
+
+    let csf_cap_denom: f64 = if cap_csf_ml > 1.0 { cap_csf_ml } else { 1.0 }
+    let compliance_reserve_pct: f64 = path_clamp_f64(
+        100.0
+            * std.f64.exp(-0.075 * (equilibrium_icp_mmhg - PATHOLOGY_BASELINE_ICP_MMHG))
+            * (1.0 - 0.35 * (csf_compensated_ml / csf_cap_denom)),
+        0.0,
+        100.0,
+    )
+
+    // Stage 3: Pathology-specific local anatomical, hemodynamic, & wall-stress effects
+    let load_denom: f64 = if total_volume_load_ml > 1.0 { total_volume_load_ml } else { 1.0 }
+    let uncomp_ratio: f64 = uncompensated_volume_ml / load_denom
+
+    let optic_chiasm_elevation_mm: f64 = 0.0
+    let vascular_displacement_mm: f64 = 0.0
+    let midline_shift_added_mm: f64 = 0.0
+    let ventricular_scale_factor: f64 = 1.0
+    let cerebrovascular_reserve_pct: f64 = 100.0
+    let collateral_recruitment_pct: f64 = 0.0
+    let aneurysm_wall_stress_kpa: f64 = 0.0
+
+    if code == PATHOLOGY_CODE_TUBERCULUM_MENINGIOMA {
+        optic_chiasm_elevation_mm = path_clamp_f64(lesion_radius_mm * 0.58 * (0.4 + 0.6 * p), 0.0, 14.0)
+        vascular_displacement_mm = path_clamp_f64(lesion_radius_mm * 0.46, 0.0, 11.0)
+        midline_shift_added_mm = 0.0
+        ventricular_scale_factor = 1.0 + hydrocephalus_volume_ml / 55.0
+        cerebrovascular_reserve_pct = path_clamp_f64(100.0 - uncomp_ratio * 35.0, 20.0, 100.0)
+        collateral_recruitment_pct = 0.0
+        aneurysm_wall_stress_kpa = 0.0
+    } else if code == PATHOLOGY_CODE_INTRAVENTRICULAR_TUMOR {
+        ventricular_scale_factor = 1.0 + (hydrocephalus_volume_ml / 48.0) * 0.78
+        midline_shift_added_mm = path_clamp_f64(1.2 + 4.8 * p * (1.0 + 0.3 * edema_factor), 0.0, 9.5)
+        optic_chiasm_elevation_mm = 0.0
+        vascular_displacement_mm = path_clamp_f64(2.0 + 6.5 * p, 0.0, 10.0)
+        cerebrovascular_reserve_pct = path_clamp_f64(
+            100.0 - (equilibrium_icp_mmhg - PATHOLOGY_BASELINE_ICP_MMHG) * 1.4,
+            15.0,
+            100.0,
+        )
+        collateral_recruitment_pct = 0.0
+        aneurysm_wall_stress_kpa = 0.0
+    } else if code == PATHOLOGY_CODE_ACOMA_ANEURYSM {
+        let p_tm_raw: f64 = map_mmhg - equilibrium_icp_mmhg
+        let p_tm_mmhg: f64 = if p_tm_raw > 10.0 { p_tm_raw } else { 10.0 }
+        let p_tm_kpa: f64 = p_tm_mmhg * PATHOLOGY_MMHG_TO_KPA
+        let t_raw: f64 = 0.32 - 0.18 * p
+        let wall_t_mm: f64 = if t_raw > 0.08 { t_raw } else { 0.08 }
+        aneurysm_wall_stress_kpa = (p_tm_kpa * (aneurysm_dome_mm * 0.5)) / (2.0 * wall_t_mm)
+        let chiasm_raw: f64 = (aneurysm_dome_mm - 8.0) * 0.45
+        optic_chiasm_elevation_mm = path_clamp_f64(if chiasm_raw > 0.0 { chiasm_raw } else { 0.0 }, 0.0, 7.5)
+        vascular_displacement_mm = path_clamp_f64(aneurysm_dome_mm * 0.38, 0.0, 9.0)
+        midline_shift_added_mm = 0.0
+        ventricular_scale_factor = 1.0
+        cerebrovascular_reserve_pct = path_clamp_f64(100.0 - p * 18.0, 45.0, 100.0)
+        collateral_recruitment_pct = 0.0
+    } else if code == PATHOLOGY_CODE_MOYAMOYA_VASCULOPATHY {
+        collateral_recruitment_pct = path_clamp_f64(
+            100.0 * path_pow_nonneg(p, 0.9) * (0.55 + 0.45 * chronicity_norm),
+            0.0,
+            100.0,
+        )
+        cerebrovascular_reserve_pct = path_clamp_f64(
+            100.0 - 92.0 * path_pow_nonneg(p, 1.15) + 14.0 * chronicity_norm * p,
+            5.0,
+            100.0,
+        )
+        vascular_displacement_mm = path_clamp_f64(1.5 + 4.5 * p, 0.0, 6.5)
+        aneurysm_wall_stress_kpa = 0.0
+        optic_chiasm_elevation_mm = 0.0
+        midline_shift_added_mm = 0.0
+        ventricular_scale_factor = 1.0
+    }
+
+    let homeostasis_code: u32 = if equilibrium_icp_mmhg < 18.0
+        && compliance_reserve_pct >= 45.0
+        && cerebrovascular_reserve_pct >= 40.0
+    {
+        0u32
+    } else if equilibrium_icp_mmhg < 26.0
+        && compliance_reserve_pct >= 20.0
+        && cerebrovascular_reserve_pct >= 20.0
+    {
+        1u32
+    } else {
+        2u32
+    }
+
+    // Stage 4: 25-point Langfitt Pressure-Volume Curve (0..60 mL in 2.5 mL steps)
+    if out_langfitt_icp.len() >= PATHOLOGY_LANGFITT_POINTS {
+        let idx: u64 = 0u64
+        while idx < PATHOLOGY_LANGFITT_POINTS {
+            let vol_ml: f64 = idx.to_f64() * PATHOLOGY_LANGFITT_STEP_ML
+            let pt = evaluate_langfitt_equilibrium(vol_ml, cap_csf_ml, cap_ven_ml, elastance_per_ml)
+            out_langfitt_icp[idx] = pt.icp_mmhg
+            idx += 1u64
+        }
+    }
+
+    PathologySummary {
+        pathology_code: code,
+        lesion_volume_ml: lesion_volume_ml,
+        edema_volume_ml: edema_volume_ml,
+        hydrocephalus_volume_ml: hydrocephalus_volume_ml,
+        total_volume_load_ml: total_volume_load_ml,
+        cap_csf_ml: cap_csf_ml,
+        cap_ven_ml: cap_ven_ml,
+        csf_compensated_ml: csf_compensated_ml,
+        venous_compensated_ml: venous_compensated_ml,
+        uncompensated_volume_ml: uncompensated_volume_ml,
+        elastance_per_ml: elastance_per_ml,
+        equilibrium_icp_mmhg: equilibrium_icp_mmhg,
+        cpp_mmhg: cpp_mmhg,
+        compliance_reserve_pct: compliance_reserve_pct,
+        homeostasis_code: homeostasis_code,
+        lesion_radius_mm: lesion_radius_mm,
+        monro_obstruction_pct: monro_obstruction_pct,
+        ventricular_scale_factor: ventricular_scale_factor,
+        midline_shift_added_mm: midline_shift_added_mm,
+        optic_chiasm_elevation_mm: optic_chiasm_elevation_mm,
+        vascular_displacement_mm: vascular_displacement_mm,
+        aneurysm_dome_diameter_mm: aneurysm_dome_mm,
+        aneurysm_neck_mm: aneurysm_neck_mm,
+        aneurysm_aspect_ratio: aneurysm_aspect_ratio,
+        aneurysm_wall_stress_kpa: aneurysm_wall_stress_kpa,
+        stenosis_pct: stenosis_pct,
+        poiseuille_conductance: poiseuille_conductance,
+        cerebrovascular_reserve_pct: cerebrovascular_reserve_pct,
+        collateral_recruitment_pct: collateral_recruitment_pct,
+    }
+}
