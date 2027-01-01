@@ -1,0 +1,22 @@
+{
+  "name": "simforge-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SimForge: Neuro-Corridor — Pre-clinical 3D stochastic trajectory optimization sandbox for surgical robotics research",
+  "workspaces": [
+    "packages/sim-core-ts",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@simforge/web",
+    "build": "npm run build --workspace=@simforge/sim-core-ts && npm run build --workspace=@simforge/web",
+    "test": "npm test --workspace=@simforge/sim-core-ts",
+    "typecheck": "npm run typecheck --workspace=@simforge/sim-core-ts && npm run typecheck --workspace=@simforge/web",
+    "bench": "npm run bench --workspace=@simforge/sim-core-ts"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
