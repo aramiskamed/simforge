@@ -431,13 +431,17 @@ export function LandingShowcase() {
                 </span>
               </div>
               <h3 className="mt-3 text-sm font-bold text-white group-hover:text-emerald-200">
-                Explore 4 Pathologies & 6-Phase Craniotomies
+                Gemini Stages 3–5 Copilot: Pathology, Ghost Physics & Surgery
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                Watch live 3D ventricular hydrocephalus dilation and Langfitt
-                Chronic vs. Acute decompensation in Pathology, then step through
-                lifted bone flaps, dural leaflets, titanium aneurysm clipping,
-                and post-op pneumocephalus in Surgery.
+                Click{" "}
+                <strong className="text-slate-200">
+                  Audit 3D Scene & Auto-Plan Approach
+                </strong>{" "}
+                in Pathology, Biomech, or Surgery: Gemini 3.5 Flash visually
+                audits the 3D brain, selects the optimal craniotomy + CSF/retractor
+                balance, restores Ghost Physics, and verifies Before/After metrics
+                in the deterministic solver.
               </p>
             </Link>
           </div>

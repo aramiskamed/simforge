@@ -80,6 +80,7 @@ import type {
   CompiledConstraintsResponse,
   OptimizeCorridorRequest,
   OptimizeCorridorResponse,
+  PlanScenarioResponse,
   RedTeamRequest,
   RedTeamResponse,
   ToolCallTrace,
@@ -1572,6 +1573,24 @@ export function SimForgeWorkbench() {
   const [isCompiling, setIsCompiling] = useState(false);
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [isRedTeaming, setIsRedTeaming] = useState(false);
+  const [isPlanningScenario, setIsPlanningScenario] = useState(false);
+  const [scenarioPlan, setScenarioPlan] = useState<PlanScenarioResponse | null>(
+    null,
+  );
+  const [scenarioPlanError, setScenarioPlanError] = useState<string | null>(
+    null,
+  );
+  const [scenarioBaselineSnapshot, setScenarioBaselineSnapshot] = useState<{
+    approachId: SurgicalApproachId;
+    phaseIndex: number;
+    intraOpCsfDrainageMl: number;
+    retractionIntensity: number;
+    headElevationDeg: number;
+    headPitchDeg: number;
+    headRollDeg: number;
+    biomechPhysicsMask: number;
+    showSurgeryOverlay: boolean;
+  } | null>(null);
 
   const [naiveBaseline, setNaiveBaseline] = useState<CorridorSnapshot | null>(
     null,
@@ -2630,6 +2649,148 @@ export function SimForgeWorkbench() {
     spherical,
   ]);
 
+  const applyScenarioPlanToScene = useCallback(
+    (plan: PlanScenarioResponse["plan"]) => {
+      setSurgeryApproachId(plan.recommendedApproachId);
+      setIntraOpCsfDrainageMl(plan.intraOpCsfDrainageMl);
+      setRetractionIntensity(plan.retractionIntensity);
+      setHeadElevationDeg(plan.headElevationDeg);
+      setHeadPitchDeg(plan.recommendedHeadPitchDeg);
+      setHeadRollDeg(plan.recommendedHeadRollDeg);
+      setSurgeryPhaseIndex(plan.recommendedPhaseIndex);
+      setShowSurgeryOverlay(true);
+      setIsSurgeryAutoPlaying(false);
+      if (plan.enforceFullGhostPhysics) {
+        setBiomechPhysicsMask(BIOMECH_PHYS_ALL);
+      }
+      setCameraPreset("approach");
+      setCameraResetNonce((n) => n + 1);
+    },
+    [],
+  );
+
+  const handleRevertScenarioPlan = useCallback(() => {
+    if (!scenarioBaselineSnapshot) return;
+    setSurgeryApproachId(scenarioBaselineSnapshot.approachId);
+    setSurgeryPhaseIndex(scenarioBaselineSnapshot.phaseIndex);
+    setIntraOpCsfDrainageMl(scenarioBaselineSnapshot.intraOpCsfDrainageMl);
+    setRetractionIntensity(scenarioBaselineSnapshot.retractionIntensity);
+    setHeadElevationDeg(scenarioBaselineSnapshot.headElevationDeg);
+    setHeadPitchDeg(scenarioBaselineSnapshot.headPitchDeg);
+    setHeadRollDeg(scenarioBaselineSnapshot.headRollDeg);
+    setBiomechPhysicsMask(scenarioBaselineSnapshot.biomechPhysicsMask);
+    setShowSurgeryOverlay(scenarioBaselineSnapshot.showSurgeryOverlay);
+    setCameraResetNonce((n) => n + 1);
+    appendTrace(
+      "info",
+      "Reverted to Pre-Gemini Baseline",
+      `Restored ${scenarioBaselineSnapshot.approachId} approach & baseline physics state.`,
+    );
+  }, [appendTrace, scenarioBaselineSnapshot]);
+
+  const handleRunGeminiScenarioPlan = useCallback(async () => {
+    if (isPlanningScenario) return;
+    setIsPlanningScenario(true);
+    setScenarioPlanError(null);
+
+    const baselineSnap = {
+      approachId: surgeryApproachId,
+      phaseIndex: surgeryPhaseIndex,
+      intraOpCsfDrainageMl,
+      retractionIntensity,
+      headElevationDeg,
+      headPitchDeg,
+      headRollDeg,
+      biomechPhysicsMask,
+      showSurgeryOverlay,
+    };
+    setScenarioBaselineSnapshot(baselineSnap);
+
+    appendTrace(
+      "tool",
+      "POST /api/gemini/plan-scenario (Vision + Physics Verifier)",
+      `Auditing ${pathologyId} + ${surgeryApproachId} + Ghost Physics mask=0x${biomechPhysicsMask.toString(16)}…`,
+    );
+
+    try {
+      const snapshot = viewportRef.current?.captureSnapshot() ?? undefined;
+      const res = await fetch("/api/gemini/plan-scenario", {
+        method: "POST",
+        headers: buildHeaders(),
+        body: JSON.stringify({
+          pathologyId,
+          progression: pathologyProgression,
+          chronicityMonths: pathologyChronicityMonths,
+          edemaFactor: pathologyEdemaFactor,
+          meanArterialPressureMmHg: pathologyMapMmHg,
+          approachId: surgeryApproachId,
+          phaseIndex: surgeryPhaseIndex,
+          intraOpCsfDrainageMl,
+          retractionIntensity,
+          interventionFraction,
+          headElevationDeg,
+          postOpRecoveryDays,
+          headPitchDeg,
+          headRollDeg,
+          csfDrainageFraction,
+          parenchymaStiffnessKpa,
+          biomechPhysicsMask,
+          canvasSnapshotBase64: snapshot,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        const msg =
+          typeof data?.error === "string"
+            ? data.error
+            : `Scenario audit failed (HTTP ${res.status})`;
+        setScenarioPlanError(msg);
+        appendTrace("error", "Gemini Perioperative Plan Failed", msg);
+        return;
+      }
+
+      const parsed = data as PlanScenarioResponse;
+      setScenarioPlan(parsed);
+      applyScenarioPlanToScene(parsed.plan);
+      appendTrace(
+        "success",
+        `Gemini Verified Plan Applied (${parsed.plannedMetrics.overallSafetyScore}/100 ${parsed.plannedMetrics.safetyVerdict})`,
+        `${parsed.baselineMetrics.approachId} → ${parsed.plannedMetrics.approachId} · Score ${parsed.baselineMetrics.overallSafetyScore} → ${parsed.plannedMetrics.overallSafetyScore} · Retractor ${parsed.baselineMetrics.peakRetractorPressureMmHg} → ${parsed.plannedMetrics.peakRetractorPressureMmHg} mmHg (${parsed.model}).`,
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to reach Gemini copilot";
+      setScenarioPlanError(msg);
+      appendTrace("error", "Gemini Perioperative Plan Error", msg);
+    } finally {
+      setIsPlanningScenario(false);
+    }
+  }, [
+    appendTrace,
+    applyScenarioPlanToScene,
+    biomechPhysicsMask,
+    buildHeaders,
+    csfDrainageFraction,
+    headElevationDeg,
+    headPitchDeg,
+    headRollDeg,
+    interventionFraction,
+    intraOpCsfDrainageMl,
+    isPlanningScenario,
+    parenchymaStiffnessKpa,
+    pathologyChronicityMonths,
+    pathologyEdemaFactor,
+    pathologyId,
+    pathologyMapMmHg,
+    pathologyProgression,
+    postOpRecoveryDays,
+    retractionIntensity,
+    showSurgeryOverlay,
+    surgeryApproachId,
+    surgeryPhaseIndex,
+  ]);
+
   const handleToggleComparison = useCallback(
     (view: ComparisonView) => {
       setComparisonView(view);
@@ -2751,7 +2912,122 @@ export function SimForgeWorkbench() {
       )
     ] ?? null;
 
-  const isBusy = isCompiling || isOptimizing || isRedTeaming;
+  const isBusy =
+    isCompiling || isOptimizing || isRedTeaming || isPlanningScenario;
+
+  const geminiScenarioCopilotCard = (
+    <div className="space-y-2 rounded-xl border border-violet-500/35 bg-gradient-to-br from-violet-950/40 via-slate-950/80 to-cyan-950/30 p-2.5 shadow-lg">
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-violet-200">
+          <Sparkles className="h-3 w-3 text-violet-400" />
+          Gemini 3.5 Flash Copilot
+        </span>
+        <span className="rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[8.5px] font-semibold text-violet-200 ring-1 ring-violet-400/35">
+          VISION + PHYSICS VERIFIER
+        </span>
+      </div>
+
+      <button
+        type="button"
+        disabled={isBusy}
+        onClick={handleRunGeminiScenarioPlan}
+        className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-violet-500 to-cyan-500 px-2.5 py-2 text-[11px] font-bold text-white shadow-md shadow-violet-950/40 transition hover:brightness-110 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {isPlanningScenario ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        ) : (
+          <Sparkles className="h-3.5 w-3.5" />
+        )}
+        <span>
+          {isPlanningScenario
+            ? "Inspecting 3D Scene & Verifying Physics…"
+            : "Audit 3D Scene & Auto-Plan Approach"}
+        </span>
+      </button>
+
+      {scenarioPlanError && (
+        <div className="rounded-md border border-rose-500/40 bg-rose-950/40 px-2 py-1.5 text-[10px] text-rose-200">
+          {scenarioPlanError}
+        </div>
+      )}
+
+      {scenarioPlan && (
+        <div className="space-y-2 border-t border-violet-500/20 pt-2 text-[10px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[9.5px] font-semibold text-emerald-300">
+              ✓ Verified by Deterministic Solver ({scenarioPlan.model})
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => applyScenarioPlanToScene(scenarioPlan.plan)}
+                className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
+              >
+                Re-Apply
+              </button>
+              {scenarioBaselineSnapshot && (
+                <button
+                  type="button"
+                  onClick={handleRevertScenarioPlan}
+                  className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-slate-300 hover:text-white"
+                >
+                  Revert
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800/90 bg-slate-950/80 p-1.5 font-mono text-[9px]">
+            <div>
+              <div className="text-[8px] uppercase text-slate-400">Score</div>
+              <div className="mt-0.5 font-semibold text-emerald-300">
+                {scenarioPlan.baselineMetrics.overallSafetyScore.toFixed(0)} →{" "}
+                {scenarioPlan.plannedMetrics.overallSafetyScore.toFixed(0)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[8px] uppercase text-slate-400">
+                Retractor
+              </div>
+              <div className="mt-0.5 font-semibold text-cyan-300">
+                {scenarioPlan.baselineMetrics.peakRetractorPressureMmHg.toFixed(
+                  1,
+                )}{" "}
+                →{" "}
+                {scenarioPlan.plannedMetrics.peakRetractorPressureMmHg.toFixed(
+                  1,
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="text-[8px] uppercase text-slate-400">Shift</div>
+              <div className="mt-0.5 font-semibold text-amber-300">
+                {scenarioPlan.baselineMetrics.biomechMidlineShiftMm.toFixed(1)}{" "}
+                → {scenarioPlan.plannedMetrics.biomechMidlineShiftMm.toFixed(1)}{" "}
+                mm
+              </div>
+            </div>
+          </div>
+
+          <p className="leading-snug text-slate-200">
+            <strong className="text-violet-300">Visual Audit: </strong>
+            {scenarioPlan.visualSceneAudit}
+          </p>
+          <p className="leading-snug text-slate-300">
+            <strong className="text-amber-300">Ghost Physics: </strong>
+            {scenarioPlan.ghostPhysicsAnalysis}
+          </p>
+          <ul className="list-disc space-y-0.5 pl-3 text-[9.5px] text-slate-400">
+            {scenarioPlan.riskMitigations.slice(0, 3).map((item, idx) => (
+              <li key={idx} className="leading-snug">
+                {item}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className="relative flex flex-1 overflow-hidden bg-[#050914]">
@@ -3664,6 +3940,7 @@ export function SimForgeWorkbench() {
                 </>
               ) : activeTab === "biomech" ? (
                 <>
+                  {geminiScenarioCopilotCard}
                   {/* 1. Couple Biomech -> Corridor Shift Toggle */}
                   <div className="space-y-1.5 rounded-lg border border-slate-800/90 bg-slate-900/60 p-2.5">
                     <button
@@ -4223,6 +4500,7 @@ export function SimForgeWorkbench() {
                 </>
               ) : activeTab === "pathology" ? (
                 <>
+                  {geminiScenarioCopilotCard}
                   {/* 1. 5-Mode Selector Cards + Frame Lesion Camera Button */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
@@ -4781,6 +5059,7 @@ export function SimForgeWorkbench() {
                 </>
               ) : activeTab === "surgery" ? (
                 <>
+                  {geminiScenarioCopilotCard}
                   {/* 1. 4 Craniotomy Approach Selector Cards + Frame Approach & 3D Overlay Toggle */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-1.5">
@@ -5355,6 +5634,20 @@ export function SimForgeWorkbench() {
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
                       Run Red-Team Stress Test
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={handleRunGeminiScenarioPlan}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-violet-400/45 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-100 transition hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isPlanningScenario ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5 text-violet-300" />
+                      )}
+                      Audit 3D Pathology, Ghost Physics & Craniotomy (Stages 3–5)
                     </button>
                   </div>
 

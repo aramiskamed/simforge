@@ -52,6 +52,7 @@ flowchart LR
         C1["POST /api/gemini/compile-constraints<br/>NL Goal → JSON Bounds & Weights"]
         C2["POST /api/gemini/optimize-corridor<br/>Vision + Function Calling<br/>propose_candidate_corridors(4)"]
         C3["POST /api/gemini/red-team<br/>2 Adversarial Perturbations<br/>+ Server Stress Test"]
+        C4["POST /api/gemini/plan-scenario<br/>Stages 3–5 Vision + Function Calling<br/>apply_perioperative_plan + Physics Verifier"]
     end
 
     Cert["JSON Robustness & Perioperative<br/>Certificates (PASS / CONDITIONAL_PASS / FAIL)"]

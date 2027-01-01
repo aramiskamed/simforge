@@ -703,3 +703,311 @@ export const RED_TEAM_RESPONSE_SCHEMA: Schema = {
   },
   required: ["scenarios", "certificateSummary", "residualRiskNotes"],
 };
+
+// ---------------------------------------------------------------------------
+// 4. POST /api/gemini/plan-scenario (Stages 3-5 Vision + Function Calling + Physics Verifier)
+// ---------------------------------------------------------------------------
+
+export const PathologyIdSchema = z.enum([
+  "none",
+  "tuberculum_meningioma",
+  "intraventricular_tumor",
+  "acoma_aneurysm",
+  "moyamoya_vasculopathy",
+]);
+
+export const SurgicalApproachIdSchema = z.enum([
+  "pterional",
+  "supraorbital_keyhole",
+  "interhemispheric",
+  "suboccipital",
+]);
+
+export const PlanScenarioRequestSchema = z.object({
+  pathologyId: PathologyIdSchema,
+  progression: z.number().finite().min(0).max(1),
+  chronicityMonths: z.number().finite().min(1).max(60).default(24),
+  edemaFactor: z.number().finite().min(0).max(1).default(0.45),
+  meanArterialPressureMmHg: z.number().finite().min(65).max(120).default(90),
+  approachId: SurgicalApproachIdSchema,
+  phaseIndex: z.number().int().min(0).max(5).default(3),
+  intraOpCsfDrainageMl: z.number().finite().min(0).max(45).default(22),
+  retractionIntensity: z.number().finite().min(0).max(1).default(0.35),
+  interventionFraction: z.number().finite().min(0).max(1).default(0.95),
+  headElevationDeg: z.number().finite().min(0).max(75).default(20),
+  postOpRecoveryDays: z.number().finite().min(1).max(14).default(7),
+  headPitchDeg: z.number().finite().min(-45).max(60).default(0),
+  headRollDeg: z.number().finite().min(-180).max(180).default(0),
+  csfDrainageFraction: z.number().finite().min(0).max(1).default(0.35),
+  parenchymaStiffnessKpa: z.number().finite().min(0.5).max(5).default(1.8),
+  biomechPhysicsMask: z.number().int().min(0).max(31).default(31),
+  userGoal: z.string().trim().max(400).optional(),
+  canvasSnapshotBase64: z.string().max(4_000_000).optional(),
+});
+export type PlanScenarioRequest = z.infer<typeof PlanScenarioRequestSchema>;
+
+export const VerifiedScenarioMetricsSchema = z.object({
+  approachId: SurgicalApproachIdSchema,
+  approachLabel: z.string(),
+  overallSafetyScore: z.number().finite(),
+  safetyVerdict: z.enum(["OPTIMAL", "CAUTION", "HIGH_RISK"]),
+  peakRetractorPressureMmHg: z.number().finite(),
+  peakNavDriftMm: z.number().finite(),
+  minCppMmHg: z.number().finite(),
+  postOpIcpMmHg: z.number().finite(),
+  biomechMidlineShiftMm: z.number().finite(),
+  biomechMaxDisplacementMm: z.number().finite(),
+});
+export type VerifiedScenarioMetrics = z.infer<typeof VerifiedScenarioMetricsSchema>;
+
+export const AppliedPerioperativePlanSchema = z.object({
+  recommendedApproachId: SurgicalApproachIdSchema,
+  intraOpCsfDrainageMl: z.number().finite().min(0).max(45),
+  retractionIntensity: z.number().finite().min(0.05).max(0.95),
+  headElevationDeg: z.number().finite().min(0).max(45),
+  recommendedHeadPitchDeg: z.number().finite().min(-35).max(45),
+  recommendedHeadRollDeg: z.number().finite().min(-90).max(90),
+  recommendedPhaseIndex: z.number().int().min(0).max(5),
+  enforceFullGhostPhysics: z.boolean(),
+});
+export type AppliedPerioperativePlan = z.infer<typeof AppliedPerioperativePlanSchema>;
+
+export const PlanScenarioResponseSchema = z.object({
+  plan: AppliedPerioperativePlanSchema,
+  visualSceneAudit: z.string().min(1),
+  ghostPhysicsAnalysis: z.string().min(1),
+  approachRationale: z.string().min(1),
+  riskMitigations: z.array(z.string().min(1)).min(1).max(5),
+  baselineMetrics: VerifiedScenarioMetricsSchema,
+  plannedMetrics: VerifiedScenarioMetricsSchema,
+  deltas: z.object({
+    safetyScoreDelta: z.number().finite(),
+    retractorPressureDeltaMmHg: z.number().finite(),
+    navDriftDeltaMm: z.number().finite(),
+    minCppDeltaMmHg: z.number().finite(),
+    biomechShiftDeltaMm: z.number().finite(),
+  }),
+  toolTrace: z.object({
+    toolName: z.string(),
+    hadVisualSnapshot: z.boolean(),
+    physicsVerified: z.boolean(),
+    approachChanged: z.boolean(),
+    ghostPhysicsRestored: z.boolean(),
+  }),
+  model: z.string().min(1),
+});
+export type PlanScenarioResponse = z.infer<typeof PlanScenarioResponseSchema>;
+
+export const APPLY_PERIOPERATIVE_PLAN_TOOL_NAME = "apply_perioperative_plan";
+
+export const APPLY_PERIOPERATIVE_PLAN_DECLARATION: FunctionDeclaration = {
+  name: APPLY_PERIOPERATIVE_PLAN_TOOL_NAME,
+  description:
+    "Propose a geometry- and physics-aware synthetic craniotomy approach, head orientation, CSF drainage volume, retractor intensity, and Ghost Physics enforcement for the active MNI152 pathology scenario. Every numeric parameter is verified immediately by the deterministic Monro-Kellie + 6-phase perioperative solver.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      recommendedApproachId: {
+        type: Type.STRING,
+        enum: [
+          "pterional",
+          "supraorbital_keyhole",
+          "interhemispheric",
+          "suboccipital",
+        ],
+        description:
+          "Best synthetic craniotomy corridor for the active pathology (pterional for ACoA/Moyamoya/Sylvian, supraorbital_keyhole for tuberculum meningioma, interhemispheric for intraventricular tumor, suboccipital for posterior fossa).",
+      },
+      intraOpCsfDrainageMl: {
+        type: Type.NUMBER,
+        description:
+          "Controlled cisternal CSF drainage volume in mL (0 to 45). Higher drainage widens the corridor and lowers retractor pressure, but excessive drainage increases navigation shift.",
+      },
+      retractionIntensity: {
+        type: Type.NUMBER,
+        description:
+          "Microsurgical corridor retraction intensity in [0.10, 0.90]. Keep low (0.18-0.35) to keep peak retractor pressure below ischemic thresholds.",
+      },
+      headElevationDeg: {
+        type: Type.NUMBER,
+        description:
+          "Surgical head elevation angle in degrees [0, 45] (15-30 deg aids venous outflow and lowers ICP without excessive pneumocephalus).",
+      },
+      recommendedHeadPitchDeg: {
+        type: Type.NUMBER,
+        description: "Recommended head pitch angle in degrees [-30, 45].",
+      },
+      recommendedHeadRollDeg: {
+        type: Type.NUMBER,
+        description: "Recommended head roll angle in degrees [-90, 90].",
+      },
+      recommendedPhaseIndex: {
+        type: Type.INTEGER,
+        description:
+          "Best perioperative phase index (0..5) to inspect in 3D after applying the plan (typically 4 for Lesion Intervention or 3 for CSF & Retraction).",
+      },
+      enforceFullGhostPhysics: {
+        type: Type.BOOLEAN,
+        description:
+          "Set true to enforce full rigid cranium + falx + tentorium Monro-Kellie Ghost Physics boundary constraints (always recommended when skull/dura physics were ablated).",
+      },
+      visualSceneAudit: {
+        type: Type.STRING,
+        description:
+          "2-3 concise engineering sentences describing what you visually observed in the 3D WebGL viewport snapshot (cortical vessels, ventricles, pathology location, bone flap/corridor alignment).",
+      },
+      ghostPhysicsAnalysis: {
+        type: Type.STRING,
+        description:
+          "1-2 concise technical sentences evaluating rigid cranial/dural Ghost Physics confinement and Monro-Kellie brain shift risk.",
+      },
+      approachRationale: {
+        type: Type.STRING,
+        description:
+          "1-2 concise technical sentences explaining why the chosen craniotomy approach and CSF/retraction balance improve mechanical safety on this synthetic phantom.",
+      },
+      riskMitigations: {
+        type: Type.ARRAY,
+        description: "3 concise engineering action bullets for corridor and ICP/CPP robustness.",
+        items: { type: Type.STRING },
+      },
+    },
+    required: [
+      "recommendedApproachId",
+      "intraOpCsfDrainageMl",
+      "retractionIntensity",
+      "headElevationDeg",
+      "recommendedHeadPitchDeg",
+      "recommendedHeadRollDeg",
+      "recommendedPhaseIndex",
+      "enforceFullGhostPhysics",
+      "visualSceneAudit",
+      "ghostPhysicsAnalysis",
+      "approachRationale",
+      "riskMitigations",
+    ],
+  },
+};
+
+export interface ExtractedPerioperativePlan {
+  plan: AppliedPerioperativePlan;
+  visualSceneAudit: string;
+  ghostPhysicsAnalysis: string;
+  approachRationale: string;
+  riskMitigations: string[];
+}
+
+export function extractPerioperativePlanFromResponse(
+  response: {
+    functionCalls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{
+          functionCall?: { name?: string; args?: Record<string, unknown> };
+        }>;
+      };
+    }>;
+  },
+  fallbackApproachId: z.infer<typeof SurgicalApproachIdSchema>,
+): ExtractedPerioperativePlan {
+  let matchingCall = response.functionCalls?.find(
+    (fc) => fc.name === APPLY_PERIOPERATIVE_PLAN_TOOL_NAME,
+  );
+  if (!matchingCall && response.candidates) {
+    for (const candidate of response.candidates) {
+      const parts = candidate.content?.parts ?? [];
+      for (const part of parts) {
+        if (part.functionCall?.name === APPLY_PERIOPERATIVE_PLAN_TOOL_NAME) {
+          matchingCall = part.functionCall;
+          break;
+        }
+      }
+      if (matchingCall) break;
+    }
+  }
+
+  if (!matchingCall || !matchingCall.args) {
+    throw new Error(
+      `Gemini did not invoke the required function '${APPLY_PERIOPERATIVE_PLAN_TOOL_NAME}'.`,
+    );
+  }
+
+  const args = matchingCall.args;
+  const rawApproach = String(args.recommendedApproachId ?? "");
+  const approachParsed = SurgicalApproachIdSchema.safeParse(rawApproach);
+  const recommendedApproachId = approachParsed.success
+    ? approachParsed.data
+    : fallbackApproachId;
+
+  const plan: AppliedPerioperativePlan = AppliedPerioperativePlanSchema.parse({
+    recommendedApproachId,
+    intraOpCsfDrainageMl: roundTo(
+      clampNumber(Number(args.intraOpCsfDrainageMl ?? 22), 0, 45),
+      1,
+    ),
+    retractionIntensity: roundTo(
+      clampNumber(Number(args.retractionIntensity ?? 0.28), 0.05, 0.95),
+      2,
+    ),
+    headElevationDeg: roundTo(
+      clampNumber(Number(args.headElevationDeg ?? 25), 0, 45),
+      0,
+    ),
+    recommendedHeadPitchDeg: roundTo(
+      clampNumber(Number(args.recommendedHeadPitchDeg ?? 15), -35, 45),
+      0,
+    ),
+    recommendedHeadRollDeg: roundTo(
+      clampNumber(Number(args.recommendedHeadRollDeg ?? 0), -90, 90),
+      0,
+    ),
+    recommendedPhaseIndex: Math.round(
+      clampNumber(Number(args.recommendedPhaseIndex ?? 4), 0, 5),
+    ),
+    enforceFullGhostPhysics:
+      typeof args.enforceFullGhostPhysics === "boolean"
+        ? args.enforceFullGhostPhysics
+        : true,
+  });
+
+  const visualSceneAudit =
+    typeof args.visualSceneAudit === "string" && args.visualSceneAudit.trim().length > 0
+      ? args.visualSceneAudit.trim()
+      : "Evaluated 3D synthetic MNI152 phantom geometry, vascular proximity, and cranial approach corridor alignment.";
+
+  const ghostPhysicsAnalysis =
+    typeof args.ghostPhysicsAnalysis === "string" &&
+    args.ghostPhysicsAnalysis.trim().length > 0
+      ? args.ghostPhysicsAnalysis.trim()
+      : "Full rigid cranial and dural Ghost Physics constraints preserve realistic Monro-Kellie shift limits during surgical corridor planning.";
+
+  const approachRationale =
+    typeof args.approachRationale === "string" &&
+    args.approachRationale.trim().length > 0
+      ? args.approachRationale.trim()
+      : "Selected approach balances shallow corridor working depth, low cortical retractor pressure, and controlled CSF relaxation.";
+
+  const rawMitigations = Array.isArray(args.riskMitigations)
+    ? args.riskMitigations
+        .map((m) => (typeof m === "string" ? m.trim() : ""))
+        .filter((m) => m.length > 0)
+        .slice(0, 5)
+    : [];
+
+  const riskMitigations =
+    rawMitigations.length > 0
+      ? rawMitigations
+      : [
+          "Keep Ghost Physics rigid skull and falx/tentorium constraints enabled while visually stripping outer layers.",
+          "Limit cisternal CSF drainage to prevent excessive navigation shift while keeping retractor pressure below ischemic thresholds.",
+          "Maintain 20–30 deg head elevation to support venous outflow and stable post-op intracranial pressure.",
+        ];
+
+  return {
+    plan,
+    visualSceneAudit,
+    ghostPhysicsAnalysis,
+    approachRationale,
+    riskMitigations,
+  };
+}

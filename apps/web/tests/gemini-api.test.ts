@@ -2,6 +2,7 @@ import { FunctionCallingConfigMode, Type, type GoogleGenAI } from "@google/genai
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as compileConstraintsPost } from "@/app/api/gemini/compile-constraints/route";
 import { POST as optimizeCorridorPost } from "@/app/api/gemini/optimize-corridor/route";
+import { POST as planScenarioPost } from "@/app/api/gemini/plan-scenario/route";
 import { POST as redTeamPost } from "@/app/api/gemini/red-team/route";
 import {
   COMPLIANCE_SYSTEM_INSTRUCTION,
@@ -17,6 +18,7 @@ import {
   resolveGeminiApiKey,
 } from "@/lib/gemini-client";
 import {
+  APPLY_PERIOPERATIVE_PLAN_TOOL_NAME,
   COMPILE_CONSTRAINTS_RESPONSE_SCHEMA,
   CompileConstraintsRequestSchema,
   CompiledConstraintsResponseSchema,
@@ -693,6 +695,81 @@ describe("Gemini API Route Handlers (No Live Network)", () => {
     expect(callArg.config.responseSchema).toBe(RED_TEAM_RESPONSE_SCHEMA);
     expect(callArg.config.systemInstruction).toContain(
       COMPLIANCE_SYSTEM_INSTRUCTION,
+    );
+  });
+
+  it("handles POST /api/gemini/plan-scenario with Vision + Function Calling + server Monro-Kellie & Surgery verification", async () => {
+    process.env.GEMINI_API_KEY = "AIzaSyPlanScenarioTestKey123";
+
+    const generateContent = vi.fn().mockResolvedValue({
+      functionCalls: [
+        {
+          name: APPLY_PERIOPERATIVE_PLAN_TOOL_NAME,
+          args: {
+            recommendedApproachId: "interhemispheric",
+            intraOpCsfDrainageMl: 20,
+            retractionIntensity: 0.22,
+            headElevationDeg: 25,
+            recommendedHeadPitchDeg: 15,
+            recommendedHeadRollDeg: 0,
+            recommendedPhaseIndex: 4,
+            enforceFullGhostPhysics: true,
+            visualSceneAudit:
+              "Intraventricular mass dilates lateral ventricles; suboccipital corridor creates excessive trajectory depth.",
+            ghostPhysicsAnalysis:
+              "Skull confinement was ablated; restoring full Monro-Kellie Ghost Physics bounds gravity midline shift.",
+            approachRationale:
+              "Interhemispheric transcallosal approach minimizes cortical traversal and lowers peak retractor load.",
+            riskMitigations: [
+              "Restore full rigid skull and falx Ghost Physics constraints.",
+              "Reduce retractor load to 0.22 to avoid cortical ischemia.",
+              "Maintain 25 deg head elevation for stable post-op ICP.",
+            ],
+          },
+        },
+      ],
+    });
+
+    __setGeminiClientFactoryForTests(
+      () => ({ models: { generateContent } }) as unknown as GoogleGenAI,
+    );
+
+    const res = await planScenarioPost(
+      makeJsonRequest("http://localhost/api/gemini/plan-scenario", {
+        pathologyId: "intraventricular_tumor",
+        progression: 0.72,
+        chronicityMonths: 12,
+        edemaFactor: 0.5,
+        meanArterialPressureMmHg: 90,
+        approachId: "suboccipital",
+        phaseIndex: 3,
+        intraOpCsfDrainageMl: 34,
+        retractionIntensity: 0.65,
+        interventionFraction: 0.95,
+        headElevationDeg: 10,
+        postOpRecoveryDays: 7,
+        headPitchDeg: 20,
+        headRollDeg: -60,
+        biomechPhysicsMask: 30, // Skull OFF (0x1e vs BIOMECH_PHYS_ALL 0x1f)!
+        canvasSnapshotBase64: `data:image/png;base64,${VALID_TINY_PNG_BASE64}`,
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.plan.recommendedApproachId).toBe("interhemispheric");
+    expect(data.toolTrace.physicsVerified).toBe(true);
+    expect(data.toolTrace.hadVisualSnapshot).toBe(true);
+    expect(data.toolTrace.approachChanged).toBe(true);
+    expect(data.toolTrace.ghostPhysicsRestored).toBe(true);
+    expect(data.plannedMetrics.overallSafetyScore).toBeGreaterThan(
+      data.baselineMetrics.overallSafetyScore,
+    );
+    expect(data.plannedMetrics.peakRetractorPressureMmHg).toBeLessThan(
+      data.baselineMetrics.peakRetractorPressureMmHg,
+    );
+    expect(data.plannedMetrics.biomechMidlineShiftMm).toBeLessThan(
+      data.baselineMetrics.biomechMidlineShiftMm,
     );
   });
 });
