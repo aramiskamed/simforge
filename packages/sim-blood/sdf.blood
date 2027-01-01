@@ -1,0 +1,203 @@
+namespace sim_blood
+
+pub const DEG_TO_RAD: f64 = 0.017453292519943295
+pub const RAD_TO_DEG: f64 = 57.29577951308232
+pub const SAMPLE_POINTS_ALONG_RAY: u32 = 25u32
+
+/// Euclidean distance between two 3D points in millimeters.
+pub fn distance_vec3(a: Vec3, b: Vec3) -> f64
+    ensures { r => r >= 0.0 }
+{
+    let dx: f64 = b.x - a.x
+    let dy: f64 = b.y - a.y
+    let dz: f64 = b.z - a.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Analytical Signed Distance Field for a sphere in millimeters.
+/// Negative inside, zero on surface, positive outside.
+pub fn sd_sphere(p: Vec3, center: Vec3, radius_mm: PositiveMm) -> f64 {
+    let r: f64 = radius_mm
+    let dx: f64 = p.x - center.x
+    let dy: f64 = p.y - center.y
+    let dz: f64 = p.z - center.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz) - r
+}
+
+/// Analytical Signed Distance Field for a capsule (line segment AB with radius) in millimeters.
+/// Negative inside, zero on surface, positive outside.
+pub fn sd_capsule(p: Vec3, a: Vec3, b: Vec3, radius_mm: PositiveMm) -> f64 {
+    let r: f64 = radius_mm
+    let pax: f64 = p.x - a.x
+    let pay: f64 = p.y - a.y
+    let paz: f64 = p.z - a.z
+
+    let bax: f64 = b.x - a.x
+    let bay: f64 = b.y - a.y
+    let baz: f64 = b.z - a.z
+
+    let ba_dot_ba: f64 = bax * bax + bay * bay + baz * baz
+    let h: f64 = 0.0
+    if ba_dot_ba > 1e-12 {
+        let proj: f64 = (pax * bax + pay * bay + paz * baz) / ba_dot_ba
+        if proj < 0.0 {
+            h = 0.0
+        } else if proj > 1.0 {
+            h = 1.0
+        } else {
+            h = proj
+        }
+    }
+
+    let dx: f64 = pax - bax * h
+    let dy: f64 = pay - bay * h
+    let dz: f64 = paz - baz * h
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz) - r
+}
+
+/// Construct a packed sphere primitive for `AvoidancePrimitive.SoA`.
+pub fn make_sphere_primitive(category_idx: u8, center: Vec3, radius_mm: PositiveMm) -> AvoidancePrimitive {
+    let r: f64 = radius_mm
+    AvoidancePrimitive {
+        is_sphere: 1u8,
+        category_idx: category_idx,
+        ax: center.x,
+        ay: center.y,
+        az: center.z,
+        bax: 0.0,
+        bay: 0.0,
+        baz: 0.0,
+        inv_ba_dot_ba: 0.0,
+        radius_mm: r,
+    }
+}
+
+/// Construct a packed capsule primitive for `AvoidancePrimitive.SoA`.
+pub fn make_capsule_primitive(category_idx: u8, a: Vec3, b: Vec3, radius_mm: PositiveMm) -> AvoidancePrimitive {
+    let r: f64 = radius_mm
+    let dx: f64 = b.x - a.x
+    let dy: f64 = b.y - a.y
+    let dz: f64 = b.z - a.z
+    let dot: f64 = dx * dx + dy * dy + dz * dz
+    let inv_dot: f64 = if dot > 1e-12 { 1.0 / dot } else { 0.0 }
+    AvoidancePrimitive {
+        is_sphere: 0u8,
+        category_idx: category_idx,
+        ax: a.x,
+        ay: a.y,
+        az: a.z,
+        bax: dx,
+        bay: dy,
+        baz: dz,
+        inv_ba_dot_ba: inv_dot,
+        radius_mm: r,
+    }
+}
+
+/// Convert spherical entry coordinates (theta_deg in [0, 90], phi_deg in XZ plane)
+/// to a 3D point on the upper cranial skull hemisphere.
+pub fn spherical_to_entry_point(
+    theta_deg: PolarAngleDeg,
+    phi_deg: f64,
+    skull_radius_mm: PositiveMm,
+    skull_center: Vec3,
+) -> Vec3 {
+    let theta_val: f64 = theta_deg
+    let radius_val: f64 = skull_radius_mm
+    let theta: f64 = theta_val * DEG_TO_RAD
+    let phi: f64 = phi_deg * DEG_TO_RAD
+
+    let sin_theta: f64 = std.f64.sin(theta)
+    let cos_theta: f64 = std.f64.cos(theta)
+
+    Vec3 {
+        x: skull_center.x + radius_val * sin_theta * std.f64.cos(phi),
+        y: skull_center.y + radius_val * cos_theta,
+        z: skull_center.z + radius_val * sin_theta * std.f64.sin(phi),
+    }
+}
+
+/// Convert a 3D skull entry point back to (theta_deg, phi_deg, radius_mm).
+pub fn entry_point_to_spherical(point: Vec3, skull_center: Vec3) -> (f64, f64, f64) {
+    let dx: f64 = point.x - skull_center.x
+    let dy: f64 = point.y - skull_center.y
+    let dz: f64 = point.z - skull_center.z
+    let r: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+
+    if r < 1e-9 {
+        return (0.0, 0.0, 0.0)
+    }
+
+    let ratio: f64 = dy / r
+    let cos_theta: f64 = if ratio < -1.0 { -1.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    let theta_deg: f64 = std.f64.acos(cos_theta) * RAD_TO_DEG
+    let phi_deg: f64 = std.f64.atan2(dz, dx) * RAD_TO_DEG
+    (theta_deg, phi_deg, r)
+}
+
+/// Evaluate a straight-line deterministic corridor along `steps` sample points
+/// against all avoidance structures in an `AvoidancePrimitive.SoA` table.
+pub fn evaluate_deterministic_corridor(
+    structures: AvoidancePrimitive.SoA,
+    entry: Vec3,
+    target: Vec3,
+    cannula_radius_mm: PositiveMm,
+    safety_margin_mm: NonNegativeMm,
+    steps: RayStepCount,
+) -> DeterministicSummary {
+    let c_rad: f64 = cannula_radius_mm
+    let s_mar: f64 = safety_margin_mm
+    let threshold: f64 = c_rad + s_mar
+    let path_length_mm: f64 = distance_vec3(entry, target)
+
+    let view = structures.view_of()
+    let s_count: u64 = structures.len()
+    let n_steps: u64 = steps.to_u64()
+    let denom: f64 = (n_steps - 1u64).to_f64()
+
+    let min_clearance: f64 = 1e9
+    let closest_idx: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < n_steps {
+        let t: f64 = i.to_f64() / denom
+        let px: f64 = entry.x + (target.x - entry.x) * t
+        let py: f64 = entry.y + (target.y - entry.y) * t
+        let pz: f64 = entry.z + (target.z - entry.z) * t
+
+        let s: u64 = 0u64
+        while s < s_count {
+            let p = Vec3 { x: px, y: py, z: pz }
+            let raw_dist: f64 = if view.is_sphere[s] == 1u8 {
+                sd_sphere(
+                    p,
+                    Vec3 { x: view.ax[s], y: view.ay[s], z: view.az[s] },
+                    PositiveMm(view.radius_mm[s]),
+                )
+            } else {
+                let a = Vec3 { x: view.ax[s], y: view.ay[s], z: view.az[s] }
+                let b = Vec3 {
+                    x: view.ax[s] + view.bax[s],
+                    y: view.ay[s] + view.bay[s],
+                    z: view.az[s] + view.baz[s],
+                }
+                sd_capsule(p, a, b, PositiveMm(view.radius_mm[s]))
+            }
+
+            let clearance: f64 = raw_dist - threshold
+            if clearance < min_clearance {
+                min_clearance = clearance
+                closest_idx = s.to_u32()
+            }
+            s += 1u64
+        }
+        i += 1u64
+    }
+
+    DeterministicSummary {
+        collision: min_clearance <= 0.0,
+        min_clearance_mm: min_clearance,
+        closest_structure_idx: closest_idx,
+        path_length_mm: path_length_mm,
+    }
+}

@@ -1,0 +1,152 @@
+namespace sim_blood
+
+@derive(Copy, std.Json)
+priv struct BenchRow {
+    num_samples: u32,
+    runs: u32,
+    median_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+    samples_per_sec: u64,
+}
+
+@derive(std.Json)
+priv struct CorridorReport {
+    theta_deg: f64,
+    phi_deg: f64,
+    deterministic_collision: bool,
+    deterministic_min_clearance_mm: f64,
+    collision_count: u32,
+    stochastic_collision_prob: f64,
+    min_distance_p95_mm: f64,
+    dominant_failure_factor: str,
+    elapsed_ms: f64,
+}
+
+@derive(std.Json)
+priv struct PhantomReport {
+    phantom_id: str,
+    naive: CorridorReport,
+    safe: CorridorReport,
+}
+
+@derive(std.Json)
+priv struct NativeBenchmarkReport {
+    engine: str,
+    benchmarks: Vec<BenchRow>,
+    phantoms: Vec<PhantomReport>,
+}
+
+priv fn failure_factor_name(code: u32) -> str {
+    if code == 1u32 {
+        "brain_shift"
+    } else if code == 2u32 {
+        "entry_registration"
+    } else if code == 3u32 {
+        "angular_error"
+    } else if code == 4u32 {
+        "nominal_geometry"
+    } else {
+        "none"
+    }
+}
+
+priv fn bench_samples(num_samples: u32, runs: u32) -> BenchRow needs { std.sys.Clock } {
+    let structures = build_phantom_sylvian()
+    let entry = sylvian_naive_entry()
+    let target = sylvian_target()
+
+    // Warmup run matching sim-core-ts benchmark harness
+    let warm_cfg = make_default_config(entry, target, SampleCount(1000u32), 42u32)
+    let _ = run_monte_carlo_batch(structures, warm_cfg)
+
+    let times: Vec<f64> = Vec.with_capacity<f64>(runs.to_u64())
+    let i: u32 = 0u32
+    while i < runs {
+        let cfg = make_default_config(entry, target, SampleCount(num_samples), 42u32 + i)
+        let timer = std.time.Timer.start()
+        let _ = run_monte_carlo_batch(structures, cfg)
+        let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1_000_000.0
+        times.push(elapsed_ms)
+        i += 1u32
+    }
+
+    times.sort_unstable_by { a, b =>
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+
+    let mid: u64 = times.len() / 2u64
+    let median_ms: f64 = times[mid]
+    let min_ms: f64 = times[0u64]
+    let max_ms: f64 = times[times.len() - 1u64]
+    let sps: u64 = if median_ms > 0.0 {
+        std.f64.round((num_samples.to_f64() / median_ms) * 1000.0).to_u64()
+    } else {
+        0u64
+    }
+
+    BenchRow {
+        num_samples: num_samples,
+        runs: runs,
+        median_ms: median_ms,
+        min_ms: min_ms,
+        max_ms: max_ms,
+        samples_per_sec: sps,
+    }
+}
+
+priv fn eval_corridor_report(
+    structures: AvoidancePrimitive.SoA,
+    entry: Vec3,
+    target: Vec3,
+) -> CorridorReport needs { std.sys.Clock, CorridorAudit } {
+    let (theta_deg, phi_deg, _radius_mm) = entry_point_to_spherical(entry, skull_center())
+    let cfg = make_default_config(entry, target, SampleCount(10000u32), 42u32)
+    let timer = std.time.Timer.start()
+    let summary = run_audited_batch(structures, cfg)
+    let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1_000_000.0
+    CorridorReport {
+        theta_deg: theta_deg,
+        phi_deg: phi_deg,
+        deterministic_collision: summary.det_collision,
+        deterministic_min_clearance_mm: summary.det_min_clearance_mm,
+        collision_count: summary.collision_count,
+        stochastic_collision_prob: summary.collision_prob_total,
+        min_distance_p95_mm: summary.min_distance_p95_mm,
+        dominant_failure_factor: failure_factor_name(summary.dominant_failure_code),
+        elapsed_ms: elapsed_ms,
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let benchmarks: Vec<BenchRow> = []
+    benchmarks.push(move bench_samples(10000u32, 7u32))
+    benchmarks.push(move bench_samples(100000u32, 3u32))
+
+    let phantoms: Vec<PhantomReport> = []
+
+    provide { CorridorAudit.Null } {
+        let sylvian = build_phantom_sylvian()
+        let sylvian_naive = eval_corridor_report(sylvian, sylvian_naive_entry(), sylvian_target())
+        let sylvian_safe = eval_corridor_report(sylvian, sylvian_safe_entry(), sylvian_target())
+        phantoms.push(move PhantomReport { phantom_id: "phantom-sylvian", naive: sylvian_naive, safe: sylvian_safe })
+
+        let skullbase = build_phantom_skullbase()
+        let skullbase_naive = eval_corridor_report(skullbase, skullbase_naive_entry(), skullbase_target())
+        let skullbase_safe = eval_corridor_report(skullbase, skullbase_safe_entry(), skullbase_target())
+        phantoms.push(move PhantomReport { phantom_id: "phantom-skullbase", naive: skullbase_naive, safe: skullbase_safe })
+
+        let ventricular = build_phantom_ventricular()
+        let ventricular_naive = eval_corridor_report(ventricular, ventricular_naive_entry(), ventricular_target())
+        let ventricular_safe = eval_corridor_report(ventricular, ventricular_safe_entry(), ventricular_target())
+        phantoms.push(move PhantomReport { phantom_id: "phantom-ventricular", naive: ventricular_naive, safe: ventricular_safe })
+    }
+
+    let report = NativeBenchmarkReport {
+        engine: "sim-blood-native",
+        benchmarks: benchmarks,
+        phantoms: phantoms,
+    }
+    let json: str = std.json.encode(report)
+    std.sys.Stdio.write_out("$json\n")?
+}

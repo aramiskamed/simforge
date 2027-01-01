@@ -1,0 +1,201 @@
+{
+  "generatedAt": "2027-01-01T02:59:11.811Z",
+  "environment": {
+    "node": "v24.22.3",
+    "platform": "linux-x64",
+    "blood": "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)",
+    "buildFlags": "--release --lto full",
+    "m1BaselineReference": {
+      "note": "Historical M1 TypeScript baseline from docs/changelog.d/m1-core-math-scaffold.md",
+      "samples10kMedianMs": 14.02,
+      "samples100kMedianMs": 183.27
+    }
+  },
+  "artifacts": {
+    "wasm": {
+      "path": "packages/sim-blood/dist/sim_blood.wasm",
+      "target": "wasm32-unknown-unknown",
+      "rawBytes": 30898,
+      "gzipBytes": 12761,
+      "hostImports": 0,
+      "exports": [
+        "memory:memory",
+        "__wasm_call_ctors:function",
+        "blood_alloc:function",
+        "blood_free:function",
+        "__blood_last_trap_ptr:function",
+        "sim_blood_run_phantom:function",
+        "sim_blood_run_sylvian:function",
+        "sim_blood_wasm_root:function"
+      ]
+    },
+    "native": {
+      "path": "packages/sim-blood/dist/sim-blood-native",
+      "target": "x86_64-unknown-linux-gnu",
+      "rawBytes": 204408
+    }
+  },
+  "comparison": {
+    "samples10k": {
+      "tsMedianMs": 14.664,
+      "bloodWasmMedianMs": 12.229,
+      "bloodNativeMedianMs": 7.99,
+      "wasmSpeedupVsTs": 1.199,
+      "nativeSpeedupVsTs": 1.835,
+      "wasmSpeedupVsM1Baseline": 1.146,
+      "nativeSpeedupVsM1Baseline": 1.755
+    },
+    "samples100k": {
+      "tsMedianMs": 136.187,
+      "bloodWasmMedianMs": 104.981,
+      "bloodNativeMedianMs": 81.645,
+      "wasmSpeedupVsTs": 1.297,
+      "nativeSpeedupVsTs": 1.668,
+      "wasmSpeedupVsM1Baseline": 1.746,
+      "nativeSpeedupVsM1Baseline": 2.245
+    }
+  },
+  "engines": {
+    "simCoreTs": {
+      "runtime": "node v24.22.3",
+      "benchmarks": [
+        {
+          "numSamples": 10000,
+          "medianMs": 14.664,
+          "minMs": 12.24,
+          "maxMs": 16.507,
+          "samplesPerSec": 681935
+        },
+        {
+          "numSamples": 100000,
+          "medianMs": 136.187,
+          "minMs": 132.261,
+          "maxMs": 150.28,
+          "samplesPerSec": 734284
+        }
+      ]
+    },
+    "simBloodWasm": {
+      "runtime": "node v24.22.3 (WebAssembly, 0 imports)",
+      "benchmarks": [
+        {
+          "numSamples": 10000,
+          "runs": 7,
+          "medianMs": 12.229,
+          "minMs": 10.539,
+          "maxMs": 13.407,
+          "samplesPerSec": 817710
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 104.981,
+          "minMs": 104.735,
+          "maxMs": 114.702,
+          "samplesPerSec": 952554
+        }
+      ]
+    },
+    "simBloodNative": {
+      "runtime": "native ELF x86_64 (-O3 LTO)",
+      "benchmarks": [
+        {
+          "numSamples": 10000,
+          "runs": 7,
+          "medianMs": 7.99,
+          "minMs": 7.832,
+          "maxMs": 8.868,
+          "samplesPerSec": 1251621
+        },
+        {
+          "numSamples": 100000,
+          "runs": 3,
+          "medianMs": 81.645,
+          "minMs": 80.588,
+          "maxMs": 85.134,
+          "samplesPerSec": 1224813
+        }
+      ]
+    }
+  },
+  "parityChecks": [
+    {
+      "phantomId": "phantom-sylvian",
+      "naiveStochasticCollisionProb": {
+        "ts": 0.3944,
+        "bloodWasm": 0.3944,
+        "bloodNative": 0.3944,
+        "maxAbsDiff": 0
+      },
+      "naiveMinDistanceP95Mm": {
+        "ts": -2.445,
+        "bloodWasm": -2.445,
+        "bloodNative": -2.445
+      },
+      "naiveDetMinClearanceMm": {
+        "ts": 3.144,
+        "bloodWasm": 3.144,
+        "bloodNative": 3.144
+      },
+      "safeStochasticCollisionProb": {
+        "ts": 0,
+        "bloodWasm": 0,
+        "bloodNative": 0,
+        "maxAbsDiff": 0
+      },
+      "exactParity": true
+    },
+    {
+      "phantomId": "phantom-skullbase",
+      "naiveStochasticCollisionProb": {
+        "ts": 0.442,
+        "bloodWasm": 0.442,
+        "bloodNative": 0.442,
+        "maxAbsDiff": 0
+      },
+      "naiveMinDistanceP95Mm": {
+        "ts": -2.741,
+        "bloodWasm": -2.741,
+        "bloodNative": -2.741
+      },
+      "naiveDetMinClearanceMm": {
+        "ts": 3.151,
+        "bloodWasm": 3.151,
+        "bloodNative": 3.151
+      },
+      "safeStochasticCollisionProb": {
+        "ts": 0.0002,
+        "bloodWasm": 0.0002,
+        "bloodNative": 0.0002,
+        "maxAbsDiff": 0
+      },
+      "exactParity": true
+    },
+    {
+      "phantomId": "phantom-ventricular",
+      "naiveStochasticCollisionProb": {
+        "ts": 0.4526,
+        "bloodWasm": 0.4526,
+        "bloodNative": 0.4526,
+        "maxAbsDiff": 0
+      },
+      "naiveMinDistanceP95Mm": {
+        "ts": -2.759,
+        "bloodWasm": -2.759,
+        "bloodNative": -2.759
+      },
+      "naiveDetMinClearanceMm": {
+        "ts": 2.993,
+        "bloodWasm": 2.993,
+        "bloodNative": 2.993
+      },
+      "safeStochasticCollisionProb": {
+        "ts": 0.001,
+        "bloodWasm": 0.001,
+        "bloodNative": 0.001,
+        "maxAbsDiff": 0
+      },
+      "exactParity": true
+    }
+  ]
+}

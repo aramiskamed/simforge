@@ -1,0 +1,851 @@
+"use client";
+
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+} from "react";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { Html, OrbitControls } from "@react-three/drei";
+import * as THREE from "three";
+import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
+import type {
+  AvoidanceStructure,
+  MonteCarloResult,
+  StructureCategory,
+  SyntheticPhantom,
+  Vec3,
+} from "@simforge/sim-core-ts";
+
+export type CameraPreset = "anterior" | "lateral" | "superior" | "corridor";
+export type SimulationMode = "deterministic" | "stochastic";
+
+export interface NeuroViewport3DHandle {
+  captureSnapshot: () => string | null;
+}
+
+export interface NeuroViewport3DProps {
+  phantom: SyntheticPhantom;
+  entryPoint: Vec3;
+  targetPoint: Vec3;
+  cannulaRadiusMm: number;
+  safetyMarginMm: number;
+  mode: SimulationMode;
+  result: MonteCarloResult | null;
+  cameraPreset: CameraPreset;
+  cameraResetNonce: number;
+  showLabels?: boolean;
+  brainShiftVector?: Vec3;
+  brainShiftMeanMm?: number;
+}
+
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
+
+const CATEGORY_COLORS: Record<StructureCategory, string> = {
+  vessel: "#fb7185",
+  tract: "#38bdf8",
+  ventricle: "#60a5fa",
+  skull_boundary: "#64748b",
+};
+
+function computeCameraPose(
+  preset: CameraPreset,
+  entryPoint: Vec3,
+  targetPoint: Vec3,
+): { position: THREE.Vector3; target: THREE.Vector3 } {
+  const entryVec = new THREE.Vector3(...entryPoint);
+  const targetVec = new THREE.Vector3(...targetPoint);
+  const lateralSign = entryVec.x >= 0 ? 1 : -1;
+
+  switch (preset) {
+    case "anterior":
+      return {
+        position: new THREE.Vector3(24 * lateralSign, 52, 222),
+        target: new THREE.Vector3(0, 14, 0),
+      };
+    case "lateral":
+      return {
+        position: new THREE.Vector3(222 * lateralSign, 44, 34),
+        target: new THREE.Vector3(0, 12, 0),
+      };
+    case "superior":
+      return {
+        position: new THREE.Vector3(0, 238, 36),
+        target: new THREE.Vector3(0, 8, 0),
+      };
+    case "corridor": {
+      const corridorDir = entryVec.clone().sub(targetVec).normalize();
+      const sideAxis = new THREE.Vector3()
+        .crossVectors(corridorDir, UP_AXIS)
+        .normalize();
+      if (sideAxis.lengthSq() < 0.01) {
+        sideAxis.set(1, 0, 0);
+      }
+      const mid = entryVec.clone().lerp(targetVec, 0.48);
+      const offset = corridorDir
+        .clone()
+        .multiplyScalar(145)
+        .add(sideAxis.multiplyScalar(82 * lateralSign))
+        .add(new THREE.Vector3(0, 32, 0));
+      return {
+        position: mid.clone().add(offset),
+        target: mid,
+      };
+    }
+  }
+}
+
+function CranialDome({ phantom }: { phantom: SyntheticPhantom }) {
+  const { center, radiusMm, minY } = phantom.skullBoundary;
+
+  const { thetaLength, rimY, rimRadius } = useMemo(() => {
+    const ratio = Math.max(-0.99, Math.min(0.99, minY / radiusMm));
+    const tLen = Math.acos(ratio);
+    const rRim = Math.sqrt(Math.max(0, radiusMm * radiusMm - minY * minY));
+    return {
+      thetaLength: tLen,
+      rimY: center[1] + minY,
+      rimRadius: rRim,
+    };
+  }, [center, minY, radiusMm]);
+
+  const rimGeometry = useMemo(() => {
+    const pts: THREE.Vector3[] = [];
+    const segs = 96;
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      pts.push(
+        new THREE.Vector3(
+          center[0] + Math.cos(a) * rimRadius,
+          rimY,
+          center[2] + Math.sin(a) * rimRadius,
+        ),
+      );
+    }
+    return new THREE.BufferGeometry().setFromPoints(pts);
+  }, [center, rimRadius, rimY]);
+
+  useEffect(() => {
+    return () => {
+      rimGeometry.dispose();
+    };
+  }, [rimGeometry]);
+
+  const rimLineObj = useMemo(() => {
+    const mat = new THREE.LineBasicMaterial({
+      color: "#38bdf8",
+      transparent: true,
+      opacity: 0.35,
+    });
+    return new THREE.Line(rimGeometry, mat);
+  }, [rimGeometry]);
+
+  useEffect(() => {
+    return () => {
+      (rimLineObj.material as THREE.Material).dispose();
+    };
+  }, [rimLineObj]);
+
+  return (
+    <group>
+      {/* Translucent glass cranial shell */}
+      <mesh position={center}>
+        <sphereGeometry
+          args={[radiusMm, 56, 36, 0, Math.PI * 2, 0, thetaLength]}
+        />
+        <meshPhysicalMaterial
+          color="#94a3b8"
+          transparent
+          opacity={0.1}
+          roughness={0.18}
+          metalness={0.05}
+          transmission={0}
+          depthWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+
+      {/* Subtle geodesic wireframe */}
+      <mesh position={center}>
+        <sphereGeometry
+          args={[radiusMm + 0.25, 24, 14, 0, Math.PI * 2, 0, thetaLength]}
+        />
+        <meshBasicMaterial
+          color="#64748b"
+          wireframe
+          transparent
+          opacity={0.11}
+          depthWrite={false}
+        />
+      </mesh>
+
+      {/* Equatorial cranial base rim */}
+      <primitive object={rimLineObj} />
+
+      {/* Reference axial ring below skull base */}
+      <mesh
+        position={[center[0], rimY - 4, center[2]]}
+        rotation={[-Math.PI / 2, 0, 0]}
+      >
+        <ringGeometry args={[rimRadius * 0.98, rimRadius * 1.015, 72]} />
+        <meshBasicMaterial
+          color="#1e293b"
+          transparent
+          opacity={0.55}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
+    </group>
+  );
+}
+
+function AvoidanceStructureMesh({
+  structure,
+  collisionProb,
+  showLabel,
+}: {
+  structure: AvoidanceStructure;
+  collisionProb: number;
+  showLabel: boolean;
+}) {
+  const baseColor = CATEGORY_COLORS[structure.category] ?? structure.color;
+  const isImpacted = collisionProb > 0.01;
+
+  const transform = useMemo(() => {
+    if (structure.shape === "sphere") {
+      return {
+        position: new THREE.Vector3(...structure.center),
+        quaternion: new THREE.Quaternion(),
+        length: 0,
+      };
+    }
+    const a = new THREE.Vector3(...structure.a);
+    const b = new THREE.Vector3(...structure.b);
+    const mid = a.clone().add(b).multiplyScalar(0.5);
+    const dir = b.clone().sub(a);
+    const length = dir.length();
+    const quat = new THREE.Quaternion();
+    if (length > 1e-5) {
+      quat.setFromUnitVectors(UP_AXIS, dir.normalize());
+    }
+    return { position: mid, quaternion: quat, length };
+  }, [structure]);
+
+  const materialProps = useMemo(() => {
+    if (structure.category === "vessel") {
+      return {
+        color: isImpacted ? "#ff4d6d" : "#fb7185",
+        emissive: isImpacted ? "#be123c" : "#4c0519",
+        emissiveIntensity: isImpacted ? 0.65 : 0.22,
+        roughness: 0.26,
+        metalness: 0.1,
+        opacity: 0.9,
+        transparent: true,
+        depthWrite: true,
+      };
+    }
+    if (structure.category === "tract") {
+      return {
+        color: "#38bdf8",
+        emissive: isImpacted ? "#0284c7" : "#082f49",
+        emissiveIntensity: isImpacted ? 0.55 : 0.2,
+        roughness: 0.35,
+        metalness: 0.05,
+        opacity: isImpacted ? 0.78 : 0.56,
+        transparent: true,
+        depthWrite: false,
+      };
+    }
+    if (structure.category === "ventricle") {
+      return {
+        color: "#60a5fa",
+        emissive: isImpacted ? "#2563eb" : "#172554",
+        emissiveIntensity: isImpacted ? 0.45 : 0.15,
+        roughness: 0.22,
+        metalness: 0.05,
+        opacity: isImpacted ? 0.46 : 0.28,
+        transparent: true,
+        depthWrite: false,
+      };
+    }
+    return {
+      color: baseColor,
+      emissive: "#0f172a",
+      emissiveIntensity: 0.1,
+      roughness: 0.65,
+      metalness: 0.1,
+      opacity: 0.32,
+      transparent: true,
+      depthWrite: false,
+    };
+  }, [baseColor, isImpacted, structure.category]);
+
+  return (
+    <group
+      position={transform.position}
+      quaternion={transform.quaternion}
+    >
+      <mesh>
+        {structure.shape === "sphere" ? (
+          <sphereGeometry args={[structure.radiusMm, 24, 18]} />
+        ) : (
+          <capsuleGeometry
+            args={[structure.radiusMm, transform.length, 10, 20]}
+          />
+        )}
+        <meshStandardMaterial {...materialProps} />
+      </mesh>
+
+      {showLabel && (
+        <Html
+          center
+          distanceFactor={210}
+          style={{ pointerEvents: "none" }}
+        >
+          <div className="whitespace-nowrap rounded border border-slate-700/70 bg-slate-950/85 px-1.5 py-0.5 font-mono text-[9px] text-slate-200 shadow-lg backdrop-blur-sm">
+            {structure.name.replace(/^Synthetic\s+/i, "")}
+            {collisionProb > 0.001 && (
+              <span className="ml-1 font-semibold text-rose-400">
+                {(collisionProb * 100).toFixed(1)}%
+              </span>
+            )}
+          </div>
+        </Html>
+      )}
+    </group>
+  );
+}
+
+function TargetBeacon({
+  center,
+  radiusMm,
+  showLabel,
+  name,
+}: {
+  center: Vec3;
+  radiusMm: number;
+  showLabel: boolean;
+  name: string;
+}) {
+  const haloRef = useRef<THREE.Mesh>(null);
+
+  useFrame((state) => {
+    if (haloRef.current) {
+      const pulse = 1 + Math.sin(state.clock.elapsedTime * 2.6) * 0.08;
+      haloRef.current.scale.setScalar(pulse);
+    }
+  });
+
+  return (
+    <group position={center}>
+      <mesh>
+        <sphereGeometry args={[radiusMm, 28, 20]} />
+        <meshStandardMaterial
+          color="#34d399"
+          emissive="#10b981"
+          emissiveIntensity={0.65}
+          roughness={0.2}
+          metalness={0.15}
+        />
+      </mesh>
+      <mesh ref={haloRef}>
+        <sphereGeometry args={[radiusMm * 1.48, 24, 18]} />
+        <meshBasicMaterial
+          color="#fbbf24"
+          transparent
+          opacity={0.2}
+          depthWrite={false}
+        />
+      </mesh>
+      {showLabel && (
+        <Html
+          position={[0, radiusMm + 5, 0]}
+          center
+          distanceFactor={210}
+          style={{ pointerEvents: "none" }}
+        >
+          <div className="whitespace-nowrap rounded border border-emerald-500/50 bg-emerald-950/90 px-1.5 py-0.5 font-mono text-[9px] font-medium text-emerald-200 shadow">
+            {name}
+          </div>
+        </Html>
+      )}
+    </group>
+  );
+}
+
+function NominalCorridor({
+  entryPoint,
+  targetPoint,
+  cannulaRadiusMm,
+  safetyMarginMm,
+  mode,
+  result,
+  brainShiftVector,
+  brainShiftMeanMm,
+  showLabel,
+}: {
+  entryPoint: Vec3;
+  targetPoint: Vec3;
+  cannulaRadiusMm: number;
+  safetyMarginMm: number;
+  mode: SimulationMode;
+  result: MonteCarloResult | null;
+  brainShiftVector: Vec3;
+  brainShiftMeanMm: number;
+  showLabel: boolean;
+}) {
+  const { midpoint, quaternion, length, entryNormalQuat } = useMemo(() => {
+    const e = new THREE.Vector3(...entryPoint);
+    const t = new THREE.Vector3(...targetPoint);
+    const mid = e.clone().add(t).multiplyScalar(0.5);
+    const dir = t.clone().sub(e);
+    const len = dir.length();
+    const quat = new THREE.Quaternion();
+    if (len > 1e-5) {
+      quat.setFromUnitVectors(UP_AXIS, dir.normalize());
+    }
+    const normalDir = e.clone().normalize();
+    const normalQuat = new THREE.Quaternion().setFromUnitVectors(
+      UP_AXIS,
+      normalDir.lengthSq() > 1e-5 ? normalDir : UP_AXIS,
+    );
+    return {
+      midpoint: mid,
+      quaternion: quat,
+      length: len,
+      entryNormalQuat: normalQuat,
+    };
+  }, [entryPoint, targetPoint]);
+
+  const { coreColor, emissiveColor } = useMemo(() => {
+    if (!result) {
+      return { coreColor: "#34d399", emissiveColor: "#059669" };
+    }
+    if (mode === "deterministic") {
+      return result.deterministicCollision
+        ? { coreColor: "#f43f5e", emissiveColor: "#be123c" }
+        : { coreColor: "#10b981", emissiveColor: "#059669" };
+    }
+    if (result.collisionProbTotal < 0.01) {
+      return { coreColor: "#10b981", emissiveColor: "#059669" };
+    }
+    if (result.collisionProbTotal <= 0.15) {
+      return { coreColor: "#f59e0b", emissiveColor: "#b45309" };
+    }
+    return { coreColor: "#f43f5e", emissiveColor: "#be123c" };
+  }, [mode, result]);
+
+  const shiftArrow = useMemo(() => {
+    const v = new THREE.Vector3(...brainShiftVector);
+    if (v.lengthSq() < 1e-6) v.set(0, -1, 0);
+    v.normalize();
+    const arrowLen = Math.min(20, Math.max(7, brainShiftMeanMm * 2.4));
+    const q = new THREE.Quaternion().setFromUnitVectors(UP_AXIS, v);
+    const start = new THREE.Vector3(...targetPoint).add(
+      v.clone().multiplyScalar(6),
+    );
+    const shaftMid = start.clone().add(v.clone().multiplyScalar(arrowLen * 0.5));
+    const tipPos = start.clone().add(v.clone().multiplyScalar(arrowLen));
+    return { q, arrowLen, shaftMid, tipPos };
+  }, [brainShiftMeanMm, brainShiftVector, targetPoint]);
+
+  return (
+    <group>
+      {/* Nominal straight cannula shaft */}
+      <mesh position={midpoint} quaternion={quaternion}>
+        <cylinderGeometry
+          args={[
+            Math.max(0.7, cannulaRadiusMm * 0.65),
+            Math.max(0.7, cannulaRadiusMm * 0.65),
+            length,
+            16,
+          ]}
+        />
+        <meshStandardMaterial
+          color={coreColor}
+          emissive={emissiveColor}
+          emissiveIntensity={0.75}
+          roughness={0.2}
+          metalness={0.25}
+        />
+      </mesh>
+
+      {/* Subtle safety margin sleeve in deterministic mode */}
+      {mode === "deterministic" && (
+        <mesh position={midpoint} quaternion={quaternion}>
+          <cylinderGeometry
+            args={[
+              cannulaRadiusMm + safetyMarginMm,
+              cannulaRadiusMm + safetyMarginMm,
+              length,
+              20,
+              1,
+              true,
+            ]}
+          />
+          <meshBasicMaterial
+            color={coreColor}
+            transparent
+            opacity={0.14}
+            side={THREE.DoubleSide}
+            depthWrite={false}
+          />
+        </mesh>
+      )}
+
+      {/* Skull entry port marker + targeting ring */}
+      <group position={entryPoint} quaternion={entryNormalQuat}>
+        <mesh>
+          <sphereGeometry args={[2.6, 18, 14]} />
+          <meshStandardMaterial
+            color={coreColor}
+            emissive={emissiveColor}
+            emissiveIntensity={0.85}
+            roughness={0.2}
+          />
+        </mesh>
+        <mesh rotation={[-Math.PI / 2, 0, 0]}>
+          <ringGeometry args={[3.8, 5.2, 32]} />
+          <meshBasicMaterial
+            color={coreColor}
+            transparent
+            opacity={0.85}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+        {showLabel && (
+          <Html
+            position={[0, 7, 0]}
+            center
+            distanceFactor={210}
+            style={{ pointerEvents: "none" }}
+          >
+            <div className="whitespace-nowrap rounded border border-slate-600/80 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] text-slate-100">
+              Entry Port
+            </div>
+          </Html>
+        )}
+      </group>
+
+      {/* Gravity / Brain-shift direction indicator in stochastic mode */}
+      {mode === "stochastic" && brainShiftMeanMm > 0.25 && (
+        <group>
+          <mesh position={shiftArrow.shaftMid} quaternion={shiftArrow.q}>
+            <cylinderGeometry args={[0.38, 0.38, shiftArrow.arrowLen, 8]} />
+            <meshBasicMaterial color="#fbbf24" transparent opacity={0.7} />
+          </mesh>
+          <mesh position={shiftArrow.tipPos} quaternion={shiftArrow.q}>
+            <coneGeometry args={[1.4, 3.6, 10]} />
+            <meshBasicMaterial color="#fbbf24" transparent opacity={0.85} />
+          </mesh>
+        </group>
+      )}
+    </group>
+  );
+}
+
+function MonteCarloCloud({
+  result,
+  visible,
+}: {
+  result: MonteCarloResult | null;
+  visible: boolean;
+}) {
+  const safeGeometry = useMemo(() => new THREE.BufferGeometry(), []);
+  const collidingGeometry = useMemo(() => new THREE.BufferGeometry(), []);
+
+  const safeMaterial = useMemo(
+    () =>
+      new THREE.LineBasicMaterial({
+        color: "#10b981",
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
+      }),
+    [],
+  );
+
+  const collidingMaterial = useMemo(
+    () =>
+      new THREE.LineBasicMaterial({
+        color: "#f43f5e",
+        transparent: true,
+        opacity: 0.82,
+        depthWrite: false,
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    if (!result || !visible) {
+      safeGeometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(0), 3),
+      );
+      collidingGeometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(0), 3),
+      );
+      safeGeometry.setDrawRange(0, 0);
+      collidingGeometry.setDrawRange(0, 0);
+      return;
+    }
+
+    const safePos = result.safeLinePositions;
+    const colPos = result.collidingLinePositions;
+
+    safeGeometry.setAttribute(
+      "position",
+      new THREE.BufferAttribute(safePos, 3),
+    );
+    safeGeometry.setDrawRange(0, safePos.length / 3);
+    safeGeometry.computeBoundingSphere();
+
+    collidingGeometry.setAttribute(
+      "position",
+      new THREE.BufferAttribute(colPos, 3),
+    );
+    collidingGeometry.setDrawRange(0, colPos.length / 3);
+    collidingGeometry.computeBoundingSphere();
+  }, [collidingGeometry, result, safeGeometry, visible]);
+
+  useEffect(() => {
+    return () => {
+      safeGeometry.dispose();
+      collidingGeometry.dispose();
+      safeMaterial.dispose();
+      collidingMaterial.dispose();
+    };
+  }, [collidingGeometry, collidingMaterial, safeGeometry, safeMaterial]);
+
+  if (!visible || !result) {
+    return null;
+  }
+
+  return (
+    <group>
+      <lineSegments
+        geometry={safeGeometry}
+        material={safeMaterial}
+        frustumCulled={false}
+      />
+      <lineSegments
+        geometry={collidingGeometry}
+        material={collidingMaterial}
+        frustumCulled={false}
+        renderOrder={2}
+      />
+    </group>
+  );
+}
+
+function CameraControllerAndSnapshot({
+  cameraPreset,
+  cameraResetNonce,
+  entryPoint,
+  targetPoint,
+  snapshotFnRef,
+}: {
+  cameraPreset: CameraPreset;
+  cameraResetNonce: number;
+  entryPoint: Vec3;
+  targetPoint: Vec3;
+  snapshotFnRef: React.MutableRefObject<(() => string | null) | null>;
+}) {
+  const { camera, gl, scene } = useThree();
+  const controlsRef = useRef<OrbitControlsImpl | null>(null);
+  const animatingRef = useRef(false);
+  const desiredPosRef = useRef(new THREE.Vector3(24, 52, 222));
+  const desiredTargetRef = useRef(new THREE.Vector3(0, 14, 0));
+
+  useEffect(() => {
+    snapshotFnRef.current = () => {
+      try {
+        gl.render(scene, camera);
+        return gl.domElement.toDataURL("image/png");
+      } catch {
+        return null;
+      }
+    };
+    return () => {
+      snapshotFnRef.current = null;
+    };
+  }, [camera, gl, scene, snapshotFnRef]);
+
+  useEffect(() => {
+    const pose = computeCameraPose(cameraPreset, entryPoint, targetPoint);
+    desiredPosRef.current.copy(pose.position);
+    desiredTargetRef.current.copy(pose.target);
+    animatingRef.current = true;
+    // Intentionally trigger smooth transition only on preset/reset change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraPreset, cameraResetNonce]);
+
+  useFrame((_, delta) => {
+    if (!animatingRef.current) return;
+    const t = 1 - Math.exp(-Math.min(delta, 0.1) * 7.5);
+    camera.position.lerp(desiredPosRef.current, t);
+    if (controlsRef.current) {
+      controlsRef.current.target.lerp(desiredTargetRef.current, t);
+      controlsRef.current.update();
+    }
+    if (
+      camera.position.distanceTo(desiredPosRef.current) < 0.35 &&
+      (!controlsRef.current ||
+        controlsRef.current.target.distanceTo(desiredTargetRef.current) < 0.35)
+    ) {
+      camera.position.copy(desiredPosRef.current);
+      if (controlsRef.current) {
+        controlsRef.current.target.copy(desiredTargetRef.current);
+        controlsRef.current.update();
+      }
+      animatingRef.current = false;
+    }
+  });
+
+  return (
+    <OrbitControls
+      ref={controlsRef}
+      makeDefault
+      enableDamping
+      dampingFactor={0.07}
+      minDistance={75}
+      maxDistance={460}
+      onStart={() => {
+        animatingRef.current = false;
+      }}
+    />
+  );
+}
+
+export const NeuroViewport3D = forwardRef<
+  NeuroViewport3DHandle,
+  NeuroViewport3DProps
+>(function NeuroViewport3D(
+  {
+    phantom,
+    entryPoint,
+    targetPoint,
+    cannulaRadiusMm,
+    safetyMarginMm,
+    mode,
+    result,
+    cameraPreset,
+    cameraResetNonce,
+    showLabels = false,
+    brainShiftVector = [0, -1, 0],
+    brainShiftMeanMm = 5,
+  },
+  ref,
+) {
+  const snapshotFnRef = useRef<(() => string | null) | null>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      captureSnapshot: () => {
+        return snapshotFnRef.current ? snapshotFnRef.current() : null;
+      },
+    }),
+    [],
+  );
+
+  return (
+    <div className="relative h-full w-full select-none bg-[radial-gradient(ellipse_at_center,_#0f172a_0%,_#050914_70%)]">
+      <Canvas
+        dpr={[1, 2]}
+        camera={{ position: [24, 52, 222], fov: 38, near: 1, far: 1500 }}
+        gl={{
+          preserveDrawingBuffer: true,
+          antialias: true,
+          alpha: false,
+          powerPreference: "high-performance",
+        }}
+      >
+        <color attach="background" args={["#050914"]} />
+        <fog attach="fog" args={["#050914", 360, 760]} />
+
+        {/* Crisp offline scientific studio lighting (zero external HDR CDN fetches) */}
+        <ambientLight intensity={0.48} color="#dbeafe" />
+        <hemisphereLight args={["#e0f2fe", "#0f172a", 0.65]} />
+        <directionalLight
+          position={[140, 210, 160]}
+          intensity={1.35}
+          color="#f8fafc"
+        />
+        <directionalLight
+          position={[-160, 80, -120]}
+          intensity={0.65}
+          color="#38bdf8"
+        />
+        <pointLight
+          position={[0, -90, 90]}
+          intensity={0.45}
+          color="#818cf8"
+        />
+
+        {/* Subtle polar studio floor grid */}
+        <gridHelper
+          args={[220, 22, "#1e293b", "#0f172a"]}
+          position={[0, -28, 0]}
+        />
+
+        {/* Synthetic Cranial Dome */}
+        <CranialDome phantom={phantom} />
+
+        {/* Avoidance Structures (vessels, tracts, ventricles, skull boundaries) */}
+        {phantom.structures.map((structure) => (
+          <AvoidanceStructureMesh
+            key={structure.id}
+            structure={structure}
+            collisionProb={result?.collisionProbByStructure[structure.id] ?? 0}
+            showLabel={showLabels}
+          />
+        ))}
+
+        {/* Deep Synthetic Target Sphere */}
+        <TargetBeacon
+          center={targetPoint}
+          radiusMm={phantom.target.radiusMm}
+          showLabel={showLabels}
+          name={phantom.target.name}
+        />
+
+        {/* Nominal Planned Trajectory Cannula */}
+        <NominalCorridor
+          entryPoint={entryPoint}
+          targetPoint={targetPoint}
+          cannulaRadiusMm={cannulaRadiusMm}
+          safetyMarginMm={safetyMarginMm}
+          mode={mode}
+          result={result}
+          brainShiftVector={brainShiftVector}
+          brainShiftMeanMm={brainShiftMeanMm}
+          showLabel={showLabels}
+        />
+
+        {/* 60fps Stochastic Monte Carlo Trajectory Cloud */}
+        <MonteCarloCloud result={result} visible={mode === "stochastic"} />
+
+        {/* Smooth camera presets + snapshot bridge */}
+        <CameraControllerAndSnapshot
+          cameraPreset={cameraPreset}
+          cameraResetNonce={cameraResetNonce}
+          entryPoint={entryPoint}
+          targetPoint={targetPoint}
+          snapshotFnRef={snapshotFnRef}
+        />
+      </Canvas>
+
+      {/* Subtle in-viewport synthetic phantom watermark for screenshots / Vision context */}
+      <div className="pointer-events-none absolute bottom-3 right-3 z-10 hidden rounded-md border border-slate-800/70 bg-slate-950/70 px-2.5 py-1 text-[10px] text-slate-400 backdrop-blur-sm md:block">
+        <span className="font-semibold text-slate-200">{phantom.name}</span>
+        <span className="mx-1.5 text-slate-600">•</span>
+        <span>Synthetic Parametric Phantom (MNI-Inspired Research Atlas)</span>
+      </div>
+    </div>
+  );
+});

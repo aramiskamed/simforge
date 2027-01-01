@@ -1,0 +1,127 @@
+namespace sim_blood
+
+/// Write a `MonteCarloSummary` into a caller-provided flat `[f64]` output slice (len >= 12):
+///   [0]  collision_count
+///   [1]  collision_prob_total
+///   [2]  min_distance_p95_mm
+///   [3]  det_collision (0.0 or 1.0)
+///   [4]  det_min_clearance_mm
+///   [5]  dominant_failure_code (0=none, 1=brain_shift, 2=entry_registration, 3=angular_error, 4=nominal)
+///   [6]  path_length_mm
+///   [7]  vessel_prob
+///   [8]  tract_prob
+///   [9]  ventricle_prob
+///   [10] skull_prob
+///   [11] primary_structure_prob
+priv fn write_summary_out(summary: MonteCarloSummary, mut out: [f64]) {
+    if out.len() >= 12u64 {
+        out[0u64] = summary.collision_count.to_f64()
+        out[1u64] = summary.collision_prob_total
+        out[2u64] = summary.min_distance_p95_mm
+        out[3u64] = if summary.det_collision { 1.0 } else { 0.0 }
+        out[4u64] = summary.det_min_clearance_mm
+        out[5u64] = summary.dominant_failure_code.to_f64()
+        out[6u64] = summary.path_length_mm
+        out[7u64] = summary.vessel_prob
+        out[8u64] = summary.tract_prob
+        out[9u64] = summary.ventricle_prob
+        out[10u64] = summary.skull_prob
+        out[11u64] = summary.primary_structure_prob
+    }
+}
+
+/// WebAssembly / C-ABI export: run `phantom-sylvian` with custom spherical entry & parameters.
+/// Returns `collision_count` directly and fills `out[0..12]` with full telemetry.
+@export("sim_blood_run_sylvian")
+pub fn sim_blood_run_sylvian(
+    theta_deg: f64,
+    phi_deg: f64,
+    num_samples: u32,
+    sigma_entry_mm: f64,
+    sigma_angle_deg: f64,
+    brain_shift_mean_mm: f64,
+    cannula_radius_mm: f64,
+    safety_margin_mm: f64,
+    seed: u32,
+    mut out: [f64],
+) -> u32 {
+    let clamped_theta: f64 = if theta_deg < 0.0 { 0.0 } else if theta_deg > 90.0 { 90.0 } else { theta_deg }
+    let safe_samples: u32 = if num_samples == 0u32 { 1u32 } else { num_samples }
+    let safe_cannula: f64 = if cannula_radius_mm <= 0.0 { 0.1 } else { cannula_radius_mm }
+    let safe_margin: f64 = if safety_margin_mm < 0.0 { 0.0 } else { safety_margin_mm }
+    let safe_sigma_entry: f64 = if sigma_entry_mm < 0.0 { 0.0 } else { sigma_entry_mm }
+    let safe_sigma_angle: f64 = if sigma_angle_deg < 0.0 { 0.0 } else { sigma_angle_deg }
+    let safe_shift: f64 = if brain_shift_mean_mm < 0.0 { 0.0 } else { brain_shift_mean_mm }
+
+    let structures = build_phantom_sylvian()
+    let entry = spherical_to_entry_point(
+        PolarAngleDeg(clamped_theta),
+        phi_deg,
+        PositiveMm(SKULL_RADIUS_MM),
+        skull_center(),
+    )
+    let cfg = CorridorConfig {
+        entry: entry,
+        target: sylvian_target(),
+        cannula_radius_mm: PositiveMm(safe_cannula),
+        safety_margin_mm: NonNegativeMm(safe_margin),
+        num_samples: SampleCount(safe_samples),
+        sigma_entry_mm: NonNegativeMm(safe_sigma_entry),
+        sigma_angle_deg: NonNegativeMm(safe_sigma_angle),
+        brain_shift_mean_mm: NonNegativeMm(safe_shift),
+        brain_shift_vec: default_brain_shift_vec(),
+        seed: seed,
+    }
+    let summary = run_monte_carlo_batch(structures, cfg)
+    write_summary_out(summary, mut out)
+    summary.collision_count
+}
+
+/// WebAssembly / C-ABI export: run any of the 3 built-in synthetic phantoms
+/// (0 = phantom-sylvian, 1 = phantom-skullbase, 2 = phantom-ventricular) with default perturbations.
+@export("sim_blood_run_phantom")
+pub fn sim_blood_run_phantom(
+    phantom_idx: u32,
+    theta_deg: f64,
+    phi_deg: f64,
+    num_samples: u32,
+    seed: u32,
+    mut out: [f64],
+) -> u32 {
+    let clamped_theta: f64 = if theta_deg < 0.0 { 0.0 } else if theta_deg > 90.0 { 90.0 } else { theta_deg }
+    let safe_samples: u32 = if num_samples == 0u32 { 1u32 } else { num_samples }
+    let entry = spherical_to_entry_point(
+        PolarAngleDeg(clamped_theta),
+        phi_deg,
+        PositiveMm(SKULL_RADIUS_MM),
+        skull_center(),
+    )
+
+    let summary = if phantom_idx == 1u32 {
+        let structures = build_phantom_skullbase()
+        let cfg = make_default_config(entry, skullbase_target(), SampleCount(safe_samples), seed)
+        run_monte_carlo_batch(structures, cfg)
+    } else if phantom_idx == 2u32 {
+        let structures = build_phantom_ventricular()
+        let cfg = make_default_config(entry, ventricular_target(), SampleCount(safe_samples), seed)
+        run_monte_carlo_batch(structures, cfg)
+    } else {
+        let structures = build_phantom_sylvian()
+        let cfg = make_default_config(entry, sylvian_target(), SampleCount(safe_samples), seed)
+        run_monte_carlo_batch(structures, cfg)
+    }
+
+    write_summary_out(summary, mut out)
+    summary.collision_count
+}
+
+/// Keep-alive entry root for `blood build sim_blood.wasm_root --emit cdylib --target wasm32-unknown-unknown`.
+@export("sim_blood_wasm_root")
+pub fn wasm_root(flag: u32) -> u32 {
+    if flag == 0x5349_4d46u32 {
+        let buf: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let _ = sim_blood_run_sylvian(68.0, 18.0, 1u32, 1.5, 1.0, 5.0, 1.5, 1.0, 42u32, mut buf)
+        let _ = sim_blood_run_phantom(0u32, 68.0, 18.0, 1u32, 42u32, mut buf)
+    }
+    0x5349_4d46u32
+}

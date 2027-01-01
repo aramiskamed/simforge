@@ -1,0 +1,109 @@
+namespace sim_blood
+
+/// Refinement type enforcing strictly positive physical measurements in millimeters.
+pub type PositiveMm = f64 where self > 0.0
+
+/// Refinement type enforcing non-negative clearances, tolerances, or dispersion in millimeters.
+pub type NonNegativeMm = f64 where self >= 0.0
+
+/// Refinement type enforcing upper cranial hemisphere polar entry angle in [0, 90] degrees.
+pub type PolarAngleDeg = f64 where self >= 0.0 && self <= 90.0
+
+/// Refinement type enforcing non-zero Monte Carlo batch size.
+pub type SampleCount = u32 where self >= 1u32
+
+/// Refinement type enforcing at least 2 sample points along a ray segment.
+pub type RayStepCount = u32 where self >= 2u32
+
+/// 3D point or vector in normalized synthetic phantom millimeters.
+@derive(Copy, std.SoA)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Analytical SDF primitive stored in a compiler-generated Structure-of-Arrays (`AvoidancePrimitive.SoA`)
+/// for contiguous, cache-friendly hot-loop evaluation across Monte Carlo samples.
+/// Kept affine (non-Copy, 72 bytes) per `blood lint[large_copy_struct]`; parameters borrow by default.
+@derive(std.SoA)
+pub struct AvoidancePrimitive {
+    pub is_sphere: u8,
+    pub category_idx: u8,
+    pub ax: f64,
+    pub ay: f64,
+    pub az: f64,
+    pub bax: f64,
+    pub bay: f64,
+    pub baz: f64,
+    pub inv_ba_dot_ba: f64,
+    pub radius_mm: f64,
+}
+
+/// Fully validated Monte Carlo corridor simulation configuration.
+/// Kept affine (120 bytes); bare parameters borrow with zero copy overhead.
+pub struct CorridorConfig {
+    pub entry: Vec3,
+    pub target: Vec3,
+    pub cannula_radius_mm: PositiveMm,
+    pub safety_margin_mm: NonNegativeMm,
+    pub num_samples: SampleCount,
+    pub sigma_entry_mm: NonNegativeMm,
+    pub sigma_angle_deg: NonNegativeMm,
+    pub brain_shift_mean_mm: NonNegativeMm,
+    pub brain_shift_vec: Vec3,
+    pub seed: u32,
+}
+
+/// Result of straight-line deterministic corridor evaluation (25 sample points).
+@derive(Copy)
+pub struct DeterministicSummary {
+    pub collision: bool,
+    pub min_clearance_mm: f64,
+    pub closest_structure_idx: u32,
+    pub path_length_mm: f64,
+}
+
+/// Result of a deterministic seeded Monte Carlo perturbation batch.
+/// Dominant failure codes:
+///   0 = none
+///   1 = brain_shift
+///   2 = entry_registration
+///   3 = angular_error
+///   4 = nominal_geometry
+pub struct MonteCarloSummary {
+    pub num_samples: u32,
+    pub seed: u32,
+    pub collision_count: u32,
+    pub collision_prob_total: f64,
+    pub vessel_prob: f64,
+    pub tract_prob: f64,
+    pub ventricle_prob: f64,
+    pub skull_prob: f64,
+    pub primary_structure_prob: f64,
+    pub min_distance_p95_mm: f64,
+    pub path_length_mm: f64,
+    pub det_collision: bool,
+    pub det_min_clearance_mm: f64,
+    pub dominant_failure_code: u32,
+    pub share_brain_shift: f64,
+    pub share_entry_registration: f64,
+    pub share_angular_error: f64,
+}
+
+/// Typed effect service separating pure Monte Carlo kernel math from telemetry/audit hooks.
+pub service CorridorAudit {
+    fn on_batch_complete(samples: u32, collisions: u32, p95_mm: f64)
+}
+
+/// Zero-overhead no-op audit layer for production & benchmark runs.
+pub layer CorridorAudit.Null: CorridorAudit {
+    fn on_batch_complete(_samples: u32, _collisions: u32, _p95_mm: f64) {}
+}
+
+/// Stdio audit layer that prints a one-line summary when invoked from CLI tooling.
+pub layer CorridorAudit.Stdio: CorridorAudit needs { std.sys.Stdio } {
+    fn on_batch_complete(samples: u32, collisions: u32, p95_mm: f64) {
+        std.sys.Stdio.write_out("[audit] samples=$samples collisions=$collisions p95_mm=$p95_mm\n") ?? ()
+    }
+}

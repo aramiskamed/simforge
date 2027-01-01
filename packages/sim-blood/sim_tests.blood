@@ -1,0 +1,192 @@
+namespace sim_blood
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+// ── 1. Exact Parity Tests against @simforge/sim-core-ts ──────────────────────────
+
+test "phantom-sylvian naive corridor matches TS parity (0% det, 39.44% stochastic)" {
+    let structures = build_phantom_sylvian()
+    let cfg = make_default_config(sylvian_naive_entry(), sylvian_target(), SampleCount(10000u32), 42u32)
+    let res = run_monte_carlo_batch(structures, cfg)
+
+    assert !res.det_collision
+    assert approx_eq(res.det_min_clearance_mm, 3.144, 0.01)
+    assert res.collision_prob_total > 0.30
+    assert approx_eq(res.collision_prob_total, 0.3944, 0.002)
+    assert approx_eq(res.min_distance_p95_mm, -2.445, 0.02)
+    assert res.dominant_failure_code == 1u32
+}
+
+test "phantom-sylvian safe corridor clears all structures (< 1% risk)" {
+    let structures = build_phantom_sylvian()
+    let cfg = make_default_config(sylvian_safe_entry(), sylvian_target(), SampleCount(10000u32), 42u32)
+    let res = run_monte_carlo_batch(structures, cfg)
+
+    assert !res.det_collision
+    assert approx_eq(res.det_min_clearance_mm, 7.509, 0.01)
+    assert res.collision_prob_total < 0.01
+    assert res.collision_count == 0u32
+}
+
+test "phantom-skullbase and phantom-ventricular match TS parity" {
+    let sb = build_phantom_skullbase()
+    let sb_naive = run_monte_carlo_batch(sb, make_default_config(skullbase_naive_entry(), skullbase_target(), SampleCount(10000u32), 42u32))
+    let sb_safe = run_monte_carlo_batch(sb, make_default_config(skullbase_safe_entry(), skullbase_target(), SampleCount(10000u32), 42u32))
+    assert !sb_naive.det_collision
+    assert sb_naive.collision_prob_total > 0.35
+    assert approx_eq(sb_naive.collision_prob_total, 0.4420, 0.002)
+    assert sb_safe.collision_prob_total < 0.01
+
+    let vt = build_phantom_ventricular()
+    let vt_naive = run_monte_carlo_batch(vt, make_default_config(ventricular_naive_entry(), ventricular_target(), SampleCount(10000u32), 42u32))
+    let vt_safe = run_monte_carlo_batch(vt, make_default_config(ventricular_safe_entry(), ventricular_target(), SampleCount(10000u32), 42u32))
+    assert !vt_naive.det_collision
+    assert vt_naive.collision_prob_total > 0.35
+    assert approx_eq(vt_naive.collision_prob_total, 0.4526, 0.002)
+    assert vt_safe.collision_prob_total < 0.01
+}
+
+// ── 2. Refinement Types, SoA Layout, & Typed Effect Tests ────────────────────────
+
+test "refinement type guards reject invalid physical parameters" {
+    assert PositiveMm.check(0.0).is_none()
+    assert PositiveMm.check(-1.5).is_none()
+    assert PositiveMm.check(1.5).is_some()
+
+    assert NonNegativeMm.check(-0.01).is_none()
+    assert NonNegativeMm.check(0.0).is_some()
+
+    assert PolarAngleDeg.check(-1.0).is_none()
+    assert PolarAngleDeg.check(90.5).is_none()
+    assert PolarAngleDeg.check(68.0).is_some()
+
+    assert SampleCount.check(0u32).is_none()
+    assert SampleCount.check(10000u32).is_some()
+}
+
+test "compiler-derived AvoidancePrimitive.SoA preserves lockstep columns" {
+    let soa = build_phantom_sylvian()
+    assert soa.len() == 7u64
+    let v = soa.view_of()
+    assert v.is_sphere.len() == 7u64
+    assert v.radius_mm.len() == 7u64
+    assert v.category_idx[0u64] == CAT_VESSEL
+    assert approx_eq(v.radius_mm[0u64], 3.2, 1e-12)
+}
+
+test "typed CorridorAudit effect wraps pure Monte Carlo kernel cleanly" {
+    let structures = build_phantom_sylvian()
+    let cfg = make_default_config(sylvian_naive_entry(), sylvian_target(), SampleCount(100u32), 42u32)
+    provide { CorridorAudit.Null } {
+        let audited = run_audited_batch(structures, cfg)
+        let pure_res = run_monte_carlo_batch(structures, cfg)
+        assert audited.collision_count == pure_res.collision_count
+    }
+}
+
+// ── 3. std.Tape Property-Based Tests ─────────────────────────────────────────────
+
+priv fn draw_coord(mut t: std.Tape) -> f64 {
+    let raw: u64 = t.pick(201u64)
+    raw.to_f64() - 100.0
+}
+
+priv fn draw_vec3(mut t: std.Tape) -> Vec3 {
+    Vec3 {
+        x: draw_coord(mut t),
+        y: draw_coord(mut t),
+        z: draw_coord(mut t),
+    }
+}
+
+test "property: sphere SDF satisfies Lipschitz-1 inequality" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let p1 = draw_vec3(mut t)
+    let p2 = draw_vec3(mut t)
+    let c = draw_vec3(mut t)
+    let r_raw: f64 = (t.pick(50u64) + 1u64).to_f64() * 0.5
+    let r = PositiveMm(r_raw)
+
+    let d1: f64 = sd_sphere(p1, c, r)
+    let d2: f64 = sd_sphere(p2, c, r)
+    let step_dist: f64 = distance_vec3(p1, p2)
+
+    assert std.f64.abs(d1 - d2) <= step_dist + 1e-9
+    // Center point always has SDF == -r
+    assert approx_eq(sd_sphere(c, c, r), -r_raw, 1e-9)
+}
+
+test "property: capsule SDF is endpoint-symmetric and reduces to sphere when A == B" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let p = draw_vec3(mut t)
+    let a = draw_vec3(mut t)
+    let b = draw_vec3(mut t)
+    let r_raw: f64 = (t.pick(40u64) + 1u64).to_f64() * 0.25
+    let r = PositiveMm(r_raw)
+
+    let d_ab: f64 = sd_capsule(p, a, b, r)
+    let d_ba: f64 = sd_capsule(p, b, a, r)
+    assert approx_eq(d_ab, d_ba, 1e-9)
+
+    let d_deg: f64 = sd_capsule(p, a, a, r)
+    let d_sph: f64 = sd_sphere(p, a, r)
+    assert approx_eq(d_deg, d_sph, 1e-9)
+}
+
+test "property: spherical entry coordinates round-trip accurately" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let theta_deg: f64 = (t.pick(88u64) + 1u64).to_f64()
+    let phi_deg: f64 = t.pick(359u64).to_f64() - 179.0
+    let radius_mm: f64 = (t.pick(60u64) + 40u64).to_f64()
+
+    let pt = spherical_to_entry_point(PolarAngleDeg(theta_deg), phi_deg, PositiveMm(radius_mm), skull_center())
+    let (rt_theta, rt_phi, rt_r) = entry_point_to_spherical(pt, skull_center())
+
+    assert approx_eq(rt_theta, theta_deg, 1e-6)
+    assert approx_eq(rt_phi, phi_deg, 1e-6)
+    assert approx_eq(rt_r, radius_mm, 1e-6)
+}
+
+test "property: increasing safety margin never decreases Monte Carlo collision count" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let theta: f64 = (t.pick(70u64) + 15u64).to_f64()
+    let phi: f64 = t.pick(120u64).to_f64() - 30.0
+    let m1: f64 = t.pick(4u64).to_f64() * 0.5
+    let m2: f64 = m1 + (t.pick(5u64) + 1u64).to_f64() * 0.5
+    let run_seed: u32 = (t.pick(1000u64) + 1u64).to_u32()
+
+    let structures = build_phantom_sylvian()
+    let entry = spherical_to_entry_point(PolarAngleDeg(theta), phi, PositiveMm(SKULL_RADIUS_MM), skull_center())
+    let target = sylvian_target()
+
+    let cfg1 = CorridorConfig {
+        entry: entry,
+        target: target,
+        cannula_radius_mm: PositiveMm(1.5),
+        safety_margin_mm: NonNegativeMm(m1),
+        num_samples: SampleCount(64u32),
+        sigma_entry_mm: NonNegativeMm(1.5),
+        sigma_angle_deg: NonNegativeMm(1.0),
+        brain_shift_mean_mm: NonNegativeMm(5.0),
+        brain_shift_vec: default_brain_shift_vec(),
+        seed: run_seed,
+    }
+    let cfg2 = CorridorConfig {
+        entry: entry,
+        target: target,
+        cannula_radius_mm: PositiveMm(1.5),
+        safety_margin_mm: NonNegativeMm(m2),
+        num_samples: SampleCount(64u32),
+        sigma_entry_mm: NonNegativeMm(1.5),
+        sigma_angle_deg: NonNegativeMm(1.0),
+        brain_shift_mean_mm: NonNegativeMm(5.0),
+        brain_shift_vec: default_brain_shift_vec(),
+        seed: run_seed,
+    }
+
+    let r1 = run_monte_carlo_batch(structures, cfg1)
+    let r2 = run_monte_carlo_batch(structures, cfg2)
+    assert r2.collision_count >= r1.collision_count
+}

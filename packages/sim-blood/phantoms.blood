@@ -1,0 +1,133 @@
+namespace sim_blood
+
+pub const CAT_VESSEL: u8 = 0u8
+pub const CAT_TRACT: u8 = 1u8
+pub const CAT_VENTRICLE: u8 = 2u8
+pub const CAT_SKULL_BOUNDARY: u8 = 3u8
+
+pub const SKULL_RADIUS_MM: f64 = 80.0
+
+pub fn skull_center() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn default_brain_shift_vec() -> Vec3 {
+    Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+}
+
+// ── Phantom 0: Sylvian Fissure Corridor (`phantom-sylvian`) ──────────────────────
+
+pub fn sylvian_target() -> Vec3 {
+    Vec3 { x: 16.0, y: 6.0, z: 6.0 }
+}
+
+pub fn sylvian_naive_entry() -> Vec3 {
+    spherical_to_entry_point(PolarAngleDeg(68.0), 18.0, PositiveMm(SKULL_RADIUS_MM), skull_center())
+}
+
+pub fn sylvian_safe_entry() -> Vec3 {
+    spherical_to_entry_point(PolarAngleDeg(32.0), 46.0, PositiveMm(SKULL_RADIUS_MM), skull_center())
+}
+
+pub fn build_phantom_sylvian() -> AvoidancePrimitive.SoA {
+    let soa = AvoidancePrimitive.SoA.with_capacity(7u64)
+    // 0: vessel-mca-m2
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: 38.0, y: 7.2, z: -4.0 }, Vec3 { x: 44.0, y: 7.8, z: 26.0 }, PositiveMm(3.2)))
+    // 1: vessel-mca-m1
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: 8.0, y: -8.5, z: 16.0 }, Vec3 { x: 36.0, y: -6.5, z: 22.0 }, PositiveMm(2.8)))
+    // 2: vessel-sylvian-vein
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: 54.0, y: 9.0, z: 34.0 }, Vec3 { x: 64.0, y: 15.0, z: 6.0 }, PositiveMm(2.4)))
+    // 3: tract-cst
+    soa.push(move make_capsule_primitive(CAT_TRACT, Vec3 { x: 8.0, y: -10.0, z: -10.0 }, Vec3 { x: 16.0, y: 54.0, z: -15.0 }, PositiveMm(4.8)))
+    // 4: tract-arcuate
+    soa.push(move make_capsule_primitive(CAT_TRACT, Vec3 { x: 38.0, y: 34.0, z: -16.0 }, Vec3 { x: 48.0, y: 12.0, z: -28.0 }, PositiveMm(4.0)))
+    // 5: ventricle-lat-r
+    soa.push(move make_capsule_primitive(CAT_VENTRICLE, Vec3 { x: 1.0, y: 20.0, z: -18.0 }, Vec3 { x: 2.0, y: 22.0, z: 18.0 }, PositiveMm(7.2)))
+    // 6: skull-base-ridge
+    soa.push(move make_capsule_primitive(CAT_SKULL_BOUNDARY, Vec3 { x: 18.0, y: -10.0, z: 30.0 }, Vec3 { x: 56.0, y: -9.0, z: 24.0 }, PositiveMm(3.8)))
+    soa
+}
+
+// ── Phantom 1: Anterior Skull Base Corridor (`phantom-skullbase`) ────────────────
+
+pub fn skullbase_target() -> Vec3 {
+    Vec3 { x: 14.0, y: 2.0, z: 18.0 }
+}
+
+pub fn skullbase_naive_entry() -> Vec3 {
+    spherical_to_entry_point(PolarAngleDeg(74.0), 44.0, PositiveMm(SKULL_RADIUS_MM), skull_center())
+}
+
+pub fn skullbase_safe_entry() -> Vec3 {
+    spherical_to_entry_point(PolarAngleDeg(28.0), 66.0, PositiveMm(SKULL_RADIUS_MM), skull_center())
+}
+
+pub fn build_phantom_skullbase() -> AvoidancePrimitive.SoA {
+    let soa = AvoidancePrimitive.SoA.with_capacity(7u64)
+    // 0: vessel-ica-supraclinoid
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: 26.0, y: -1.5, z: 22.0 }, Vec3 { x: 38.0, y: 0.2, z: 46.0 }, PositiveMm(3.1)))
+    // 1: vessel-aca-a1
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: -2.0, y: 1.0, z: 28.0 }, Vec3 { x: 8.0, y: -8.0, z: 34.0 }, PositiveMm(2.5)))
+    // 2: vessel-pca-basilar
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: 0.0, y: -10.0, z: -2.0 }, Vec3 { x: 12.0, y: -9.0, z: 2.0 }, PositiveMm(2.8)))
+    // 3: tract-optic-chiasm
+    soa.push(move make_capsule_primitive(CAT_TRACT, Vec3 { x: 0.0, y: -9.0, z: 14.0 }, Vec3 { x: 24.0, y: -8.0, z: -4.0 }, PositiveMm(3.2)))
+    // 4: tract-uncinate
+    soa.push(move make_capsule_primitive(CAT_TRACT, Vec3 { x: 40.0, y: 14.0, z: 14.0 }, Vec3 { x: 46.0, y: 26.0, z: 30.0 }, PositiveMm(3.8)))
+    // 5: ventricle-frontal-horn (sphere)
+    soa.push(move make_sphere_primitive(CAT_VENTRICLE, Vec3 { x: 1.0, y: 24.0, z: 6.0 }, PositiveMm(8.5)))
+    // 6: skull-orbital-roof
+    soa.push(move make_capsule_primitive(CAT_SKULL_BOUNDARY, Vec3 { x: 10.0, y: -10.0, z: 48.0 }, Vec3 { x: 44.0, y: -9.0, z: 46.0 }, PositiveMm(4.0)))
+    soa
+}
+
+// ── Phantom 2: Periventricular Thalamic Corridor (`phantom-ventricular`) ─────────
+
+pub fn ventricular_target() -> Vec3 {
+    Vec3 { x: -16.0, y: 6.0, z: -6.0 }
+}
+
+pub fn ventricular_naive_entry() -> Vec3 {
+    spherical_to_entry_point(PolarAngleDeg(70.0), -158.0, PositiveMm(SKULL_RADIUS_MM), skull_center())
+}
+
+pub fn ventricular_safe_entry() -> Vec3 {
+    spherical_to_entry_point(PolarAngleDeg(28.0), 148.0, PositiveMm(SKULL_RADIUS_MM), skull_center())
+}
+
+pub fn build_phantom_ventricular() -> AvoidancePrimitive.SoA {
+    let soa = AvoidancePrimitive.SoA.with_capacity(8u64)
+    // 0: vessel-thalamostriate
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: -36.0, y: 5.2, z: -28.0 }, Vec3 { x: -42.0, y: 6.8, z: -6.0 }, PositiveMm(3.1)))
+    // 1: vessel-pca-p2
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: -8.0, y: -10.5, z: -16.0 }, Vec3 { x: -26.0, y: -9.5, z: -2.0 }, PositiveMm(2.6)))
+    // 2: vessel-parietal-bridging
+    soa.push(move make_capsule_primitive(CAT_VESSEL, Vec3 { x: -14.0, y: 56.0, z: -44.0 }, Vec3 { x: -4.0, y: 68.0, z: -28.0 }, PositiveMm(2.5)))
+    // 3: tract-optic-radiation-l
+    soa.push(move make_capsule_primitive(CAT_TRACT, Vec3 { x: -26.0, y: -7.0, z: -18.0 }, Vec3 { x: -46.0, y: -4.0, z: -50.0 }, PositiveMm(4.0)))
+    // 4: tract-internal-capsule-l
+    soa.push(move make_capsule_primitive(CAT_TRACT, Vec3 { x: -10.0, y: -8.0, z: 16.0 }, Vec3 { x: -14.0, y: 34.0, z: 20.0 }, PositiveMm(4.2)))
+    // 5: ventricle-atrium-l
+    soa.push(move make_capsule_primitive(CAT_VENTRICLE, Vec3 { x: -10.0, y: 18.0, z: -26.0 }, Vec3 { x: -22.0, y: 12.0, z: -42.0 }, PositiveMm(7.5)))
+    // 6: ventricle-third (sphere)
+    soa.push(move make_sphere_primitive(CAT_VENTRICLE, Vec3 { x: 2.0, y: 2.0, z: -4.0 }, PositiveMm(5.2)))
+    // 7: skull-petrous-ridge-l
+    soa.push(move make_capsule_primitive(CAT_SKULL_BOUNDARY, Vec3 { x: -24.0, y: -10.0, z: -16.0 }, Vec3 { x: -58.0, y: -9.0, z: -20.0 }, PositiveMm(3.8)))
+    soa
+}
+
+/// Default stochastic perturbation configuration matching `@simforge/sim-core-ts`.
+pub fn make_default_config(entry: Vec3, target: Vec3, num_samples: SampleCount, seed: u32) -> CorridorConfig {
+    CorridorConfig {
+        entry: entry,
+        target: target,
+        cannula_radius_mm: PositiveMm(1.5),
+        safety_margin_mm: NonNegativeMm(1.0),
+        num_samples: num_samples,
+        sigma_entry_mm: NonNegativeMm(1.5),
+        sigma_angle_deg: NonNegativeMm(1.0),
+        brain_shift_mean_mm: NonNegativeMm(5.0),
+        brain_shift_vec: default_brain_shift_vec(),
+        seed: seed,
+    }
+}

@@ -1,0 +1,376 @@
+namespace sim_blood
+
+const BRAIN_SHIFT_CV: f64 = 0.3
+const INV_STEPS: f64 = 0.041666666666666664
+
+/// Deterministic 32-bit PRNG (Mulberry32) with Box-Muller standard normal generator.
+/// Matches `@simforge/sim-core-ts` (`SeededRng`) bit-for-bit on 32-bit integer transitions.
+@derive(Copy)
+pub struct SeededRng {
+    pub state: u32,
+    pub has_spare: bool,
+    pub spare: f64,
+}
+
+pub fn rng_new(seed: u32) -> SeededRng {
+    let init: u32 = if seed == 0u32 { 0x6d2b79f5u32 } else { seed }
+    SeededRng {
+        state: init,
+        has_spare: false,
+        spare: 0.0,
+    }
+}
+
+/// Uniform float in [0, 1) using Mulberry32 with explicit wrapping 32-bit arithmetic.
+@overflow(wrap)
+@inline
+pub fn rng_next_uniform(mut rng: SeededRng) -> f64 {
+    let s: u32 = rng.state + 0x6d2b79f5u32
+    rng.state = s
+    let t: u32 = (s ^ (s >> 15u32)) * (s | 1u32)
+    t = t ^ (t + ((t ^ (t >> 7u32)) * (t | 61u32)))
+    let out: u32 = t ^ (t >> 14u32)
+    out.to_f64() / 4294967296.0
+}
+
+/// Standard Gaussian N(0, 1) using Box-Muller transform.
+@inline
+pub fn rng_next_gaussian(mut rng: SeededRng) -> f64 {
+    if rng.has_spare {
+        rng.has_spare = false
+        return rng.spare
+    }
+
+    let u1: f64 = rng_next_uniform(mut rng)
+    if u1 < 1e-12 {
+        u1 = 1e-12
+    }
+    let u2: f64 = rng_next_uniform(mut rng)
+
+    let mag: f64 = std.f64.sqrt(-2.0 * std.f64.ln(u1))
+    let angle: f64 = std.f64.TAU * u2
+    rng.spare = mag * std.f64.sin(angle)
+    rng.has_spare = true
+    mag * std.f64.cos(angle)
+}
+
+/// Pure, zero-effect Monte Carlo stochastic corridor evaluation kernel.
+/// Operates directly on the compiler-generated `AvoidancePrimitive.SoA` column slices.
+pub fn run_monte_carlo_batch(
+    structures: AvoidancePrimitive.SoA,
+    cfg: CorridorConfig,
+) -> MonteCarloSummary {
+    let s_count: u64 = structures.len()
+    let num_samples_u32: u32 = cfg.num_samples
+    let num_samples: u64 = num_samples_u32.to_u64()
+
+    let e0x: f64 = cfg.entry.x
+    let e0y: f64 = cfg.entry.y
+    let e0z: f64 = cfg.entry.z
+
+    let t0x: f64 = cfg.target.x
+    let t0y: f64 = cfg.target.y
+    let t0z: f64 = cfg.target.z
+
+    let d0x: f64 = t0x - e0x
+    let d0y: f64 = t0y - e0y
+    let d0z: f64 = t0z - e0z
+    let path_length_mm: f64 = std.f64.sqrt(d0x * d0x + d0y * d0y + d0z * d0z)
+    let inv_len: f64 = if path_length_mm > 1e-9 { 1.0 / path_length_mm } else { 0.0 }
+
+    let dir_x: f64 = d0x * inv_len
+    let dir_y: f64 = d0y * inv_len
+    let dir_z: f64 = d0z * inv_len
+
+    // Orthonormal basis (u, v, dir) perpendicular to nominal trajectory
+    let ref_x: f64 = 0.0
+    let ref_y: f64 = 1.0
+    let ref_z: f64 = 0.0
+    if std.f64.abs(dir_y) > 0.92 {
+        ref_x = 1.0
+        ref_y = 0.0
+        ref_z = 0.0
+    }
+
+    let ux: f64 = dir_y * ref_z - dir_z * ref_y
+    let uy: f64 = dir_z * ref_x - dir_x * ref_z
+    let uz: f64 = dir_x * ref_y - dir_y * ref_x
+    let u_len: f64 = std.f64.sqrt(ux * ux + uy * uy + uz * uz)
+    if u_len > 1e-9 {
+        ux = ux / u_len
+        uy = uy / u_len
+        uz = uz / u_len
+    }
+
+    let vx: f64 = dir_y * uz - dir_z * uy
+    let vy: f64 = dir_z * ux - dir_x * uz
+    let vz: f64 = dir_x * uy - dir_y * ux
+
+    // Normalize brain shift vector
+    let gx: f64 = cfg.brain_shift_vec.x
+    let gy: f64 = cfg.brain_shift_vec.y
+    let gz: f64 = cfg.brain_shift_vec.z
+    let g_len: f64 = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+    if g_len > 1e-9 {
+        gx = gx / g_len
+        gy = gy / g_len
+        gz = gz / g_len
+    } else {
+        gx = 0.0
+        gy = -1.0
+        gz = 0.0
+    }
+
+    let sigma_entry: f64 = cfg.sigma_entry_mm
+    let sigma_angle_deg: f64 = cfg.sigma_angle_deg
+    let sigma_angle_rad: f64 = sigma_angle_deg * DEG_TO_RAD
+    let shift_mean: f64 = cfg.brain_shift_mean_mm
+    let shift_std: f64 = shift_mean * BRAIN_SHIFT_CV
+    let c_rad: f64 = cfg.cannula_radius_mm
+    let s_mar: f64 = cfg.safety_margin_mm
+    let threshold: f64 = c_rad + s_mar
+
+    let det = evaluate_deterministic_corridor(
+        structures,
+        cfg.entry,
+        cfg.target,
+        cfg.cannula_radius_mm,
+        cfg.safety_margin_mm,
+        RayStepCount(SAMPLE_POINTS_ALONG_RAY),
+    )
+
+    // Borrow compiler-generated SoA column views once outside the hot loop
+    let view = structures.view_of()
+
+    let sample_min_clearances: Vec<f64> = Vec.with_capacity<f64>(num_samples)
+    let struct_hit_counts: Vec<u32> = Vec.filled<u32>(s_count, 0u32)
+    let struct_hit_flag: Vec<u8> = Vec.filled<u8>(s_count, 0u8)
+
+    let cat0_hits: u32 = 0u32
+    let cat1_hits: u32 = 0u32
+    let cat2_hits: u32 = 0u32
+    let cat3_hits: u32 = 0u32
+
+    let collision_count: u32 = 0u32
+    let factor_shift_score: f64 = 0.0
+    let factor_entry_score: f64 = 0.0
+    let factor_angle_score: f64 = 0.0
+
+    let rng = rng_new(cfg.seed)
+
+    let sample: u64 = 0u64
+    while sample < num_samples {
+        // 1. Entry registration perturbation
+        let de_x: f64 = if sigma_entry > 0.0 { rng_next_gaussian(mut rng) * sigma_entry } else { 0.0 }
+        let de_y: f64 = if sigma_entry > 0.0 { rng_next_gaussian(mut rng) * sigma_entry } else { 0.0 }
+        let de_z: f64 = if sigma_entry > 0.0 { rng_next_gaussian(mut rng) * sigma_entry } else { 0.0 }
+
+        let ex: f64 = e0x + de_x
+        let ey: f64 = e0y + de_y
+        let ez: f64 = e0z + de_z
+
+        // 2. Angular insertion error
+        let dix: f64 = dir_x
+        let diy: f64 = dir_y
+        let diz: f64 = dir_z
+        if sigma_angle_rad > 0.0 {
+            let au: f64 = rng_next_gaussian(mut rng) * sigma_angle_rad
+            let av: f64 = rng_next_gaussian(mut rng) * sigma_angle_rad
+            let rx: f64 = dir_x + au * ux + av * vx
+            let ry: f64 = dir_y + au * uy + av * vy
+            let rz: f64 = dir_z + au * uz + av * vz
+            let r_inv: f64 = 1.0 / std.f64.sqrt(rx * rx + ry * ry + rz * rz)
+            dix = rx * r_inv
+            diy = ry * r_inv
+            diz = rz * r_inv
+        }
+
+        let ang_tip_dx: f64 = (dix - dir_x) * path_length_mm
+        let ang_tip_dy: f64 = (diy - dir_y) * path_length_mm
+        let ang_tip_dz: f64 = (diz - dir_z) * path_length_mm
+
+        // 3. Brain shift magnitude
+        let shift_mag: f64 = 0.0
+        if shift_mean > 0.0 {
+            let raw_shift: f64 = shift_mean + rng_next_gaussian(mut rng) * shift_std
+            shift_mag = if raw_shift < 0.0 { 0.0 } else { raw_shift }
+        }
+        let shift_dx: f64 = gx * shift_mag
+        let shift_dy: f64 = gy * shift_mag
+        let shift_dz: f64 = gz * shift_mag
+
+        // Perturbed tip endpoint
+        let tx: f64 = ex + dix * path_length_mm + shift_dx
+        let ty: f64 = ey + diy * path_length_mm + shift_dy
+        let tz: f64 = ez + diz * path_length_mm + shift_dz
+
+        let seg_dx: f64 = tx - ex
+        let seg_dy: f64 = ty - ey
+        let seg_dz: f64 = tz - ez
+
+        let min_clearance: f64 = 1e9
+        let worst_t: f64 = 0.0
+        let hit_any: bool = false
+        let hit_cat_mask: u32 = 0u32
+
+        let s_reset: u64 = 0u64
+        while s_reset < s_count {
+            struct_hit_flag[s_reset] = 0u8
+            s_reset += 1u64
+        }
+
+        // Evaluate 25 points along the perturbed segment [E_i -> T_i]
+        let step: u64 = 0u64
+        while step < 25u64 {
+            let t: f64 = step.to_f64() * INV_STEPS
+            let px: f64 = ex + seg_dx * t
+            let py: f64 = ey + seg_dy * t
+            let pz: f64 = ez + seg_dz * t
+
+            let s: u64 = 0u64
+            while s < s_count {
+                let raw_dist: f64 = if view.is_sphere[s] == 1u8 {
+                    let dx: f64 = px - view.ax[s]
+                    let dy: f64 = py - view.ay[s]
+                    let dz: f64 = pz - view.az[s]
+                    std.f64.sqrt(dx * dx + dy * dy + dz * dz) - view.radius_mm[s]
+                } else {
+                    let pax: f64 = px - view.ax[s]
+                    let pay: f64 = py - view.ay[s]
+                    let paz: f64 = pz - view.az[s]
+                    let bx: f64 = view.bax[s]
+                    let by: f64 = view.bay[s]
+                    let bz: f64 = view.baz[s]
+                    let proj: f64 = (pax * bx + pay * by + paz * bz) * view.inv_ba_dot_ba[s]
+                    let h: f64 = if proj < 0.0 { 0.0 } else if proj > 1.0 { 1.0 } else { proj }
+                    let dx: f64 = pax - bx * h
+                    let dy: f64 = pay - by * h
+                    let dz: f64 = paz - bz * h
+                    std.f64.sqrt(dx * dx + dy * dy + dz * dz) - view.radius_mm[s]
+                }
+
+                let clearance: f64 = raw_dist - threshold
+                if clearance < min_clearance {
+                    min_clearance = clearance
+                    worst_t = t
+                }
+                if clearance <= 0.0 {
+                    hit_any = true
+                    if struct_hit_flag[s] == 0u8 {
+                        struct_hit_flag[s] = 1u8
+                        struct_hit_counts[s] = struct_hit_counts[s] + 1u32
+                        let shift_bits: u32 = view.category_idx[s].to_u32()
+                        hit_cat_mask = hit_cat_mask | (1u32 << shift_bits)
+                    }
+                }
+                s += 1u64
+            }
+            step += 1u64
+        }
+
+        sample_min_clearances.push(min_clearance)
+
+        if hit_any {
+            collision_count += 1u32
+            if (hit_cat_mask & 1u32) != 0u32 { cat0_hits += 1u32 }
+            if (hit_cat_mask & 2u32) != 0u32 { cat1_hits += 1u32 }
+            if (hit_cat_mask & 4u32) != 0u32 { cat2_hits += 1u32 }
+            if (hit_cat_mask & 8u32) != 0u32 { cat3_hits += 1u32 }
+
+            let a_dx: f64 = ang_tip_dx * worst_t
+            let a_dy: f64 = ang_tip_dy * worst_t
+            let a_dz: f64 = ang_tip_dz * worst_t
+
+            let s_dx: f64 = shift_dx * worst_t
+            let s_dy: f64 = shift_dy * worst_t
+            let s_dz: f64 = shift_dz * worst_t
+
+            let tot_dx: f64 = de_x + a_dx + s_dx
+            let tot_dy: f64 = de_y + a_dy + s_dy
+            let tot_dz: f64 = de_z + a_dz + s_dz
+
+            let proj_entry: f64 = de_x * tot_dx + de_y * tot_dy + de_z * tot_dz
+            let proj_angle: f64 = a_dx * tot_dx + a_dy * tot_dy + a_dz * tot_dz
+            let proj_shift: f64 = s_dx * tot_dx + s_dy * tot_dy + s_dz * tot_dz
+
+            if proj_entry > 0.0 { factor_entry_score += proj_entry }
+            if proj_angle > 0.0 { factor_angle_score += proj_angle }
+            if proj_shift > 0.0 { factor_shift_score += proj_shift }
+        }
+
+        sample += 1u64
+    }
+
+    // Sort per-sample clearances ascending for 5th percentile (95% worst-case clearance bound)
+    sample_min_clearances.sort_unstable_by { a, b =>
+        if a < b {
+            std.Ordering.Less
+        } else if a > b {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+
+    let raw_p95_idx: u64 = std.f64.floor(0.05 * num_samples.to_f64()).to_u64()
+    let p95_idx: u64 = if raw_p95_idx >= num_samples { num_samples - 1u64 } else { raw_p95_idx }
+    let min_distance_p95_mm: f64 = sample_min_clearances[p95_idx]
+
+    let n_f64: f64 = num_samples.to_f64()
+    let collision_prob_total: f64 = collision_count.to_f64() / n_f64
+    let primary_prob: f64 = if s_count > 0u64 { struct_hit_counts[0u64].to_f64() / n_f64 } else { 0.0 }
+
+    let total_factor: f64 = factor_shift_score + factor_entry_score + factor_angle_score
+    let dom_code: u32 = 0u32
+    let share_shift: f64 = 0.0
+    let share_entry: f64 = 0.0
+    let share_angle: f64 = 0.0
+
+    if collision_count > 0u32 {
+        if total_factor > 1e-9 {
+            share_shift = factor_shift_score / total_factor
+            share_entry = factor_entry_score / total_factor
+            share_angle = factor_angle_score / total_factor
+
+            if factor_shift_score >= factor_entry_score && factor_shift_score >= factor_angle_score {
+                dom_code = 1u32
+            } else if factor_entry_score >= factor_shift_score && factor_entry_score >= factor_angle_score {
+                dom_code = 2u32
+            } else {
+                dom_code = 3u32
+            }
+        } else if det.collision {
+            dom_code = 4u32
+        }
+    }
+
+    MonteCarloSummary {
+        num_samples: num_samples_u32,
+        seed: cfg.seed,
+        collision_count: collision_count,
+        collision_prob_total: collision_prob_total,
+        vessel_prob: cat0_hits.to_f64() / n_f64,
+        tract_prob: cat1_hits.to_f64() / n_f64,
+        ventricle_prob: cat2_hits.to_f64() / n_f64,
+        skull_prob: cat3_hits.to_f64() / n_f64,
+        primary_structure_prob: primary_prob,
+        min_distance_p95_mm: min_distance_p95_mm,
+        path_length_mm: path_length_mm,
+        det_collision: det.collision,
+        det_min_clearance_mm: det.min_clearance_mm,
+        dominant_failure_code: dom_code,
+        share_brain_shift: share_shift,
+        share_entry_registration: share_entry,
+        share_angular_error: share_angle,
+    }
+}
+
+/// Effectful wrapper demonstrating Blood's typed `needs` capability boundary.
+pub fn run_audited_batch(
+    structures: AvoidancePrimitive.SoA,
+    cfg: CorridorConfig,
+) -> MonteCarloSummary needs { CorridorAudit } {
+    let summary = run_monte_carlo_batch(structures, cfg)
+    CorridorAudit.on_batch_complete(summary.num_samples, summary.collision_count, summary.min_distance_p95_mm)
+    summary
+}

@@ -1,0 +1,2338 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  Camera,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Cpu,
+  Download,
+  Eye,
+  KeyRound,
+  Layers,
+  Loader2,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Tag,
+  Terminal,
+  Zap,
+} from "lucide-react";
+import {
+  COMPLIANCE_DISCLAIMER,
+  PHANTOMS,
+  RESEARCH_ATLAS_LABEL,
+  getPhantomById,
+  sphericalToEntryPoint,
+  type CorridorRequest,
+  type FailureFactor,
+  type MonteCarloResult,
+  type PerturbationParams,
+  type PhantomId,
+  type SphericalEntry,
+  type StructureCategory,
+  type Vec3,
+} from "@simforge/sim-core-ts";
+import type {
+  CompactTelemetry,
+  CompileConstraintsRequest,
+  CompiledConstraintsResponse,
+  OptimizeCorridorRequest,
+  OptimizeCorridorResponse,
+  RedTeamRequest,
+  RedTeamResponse,
+  ToolCallTrace,
+} from "@/lib/gemini-schemas";
+import { runMonteCarloInWorker } from "@/lib/worker-client";
+import {
+  NeuroViewport3D,
+  type CameraPreset,
+  type NeuroViewport3DHandle,
+  type SimulationMode,
+} from "@/components/NeuroViewport3D";
+
+type DrawerTab = "physics" | "gemini";
+type ComparisonView = "naive" | "optimized";
+
+interface CorridorSnapshot {
+  spherical: SphericalEntry;
+  entryPoint: Vec3;
+  result: MonteCarloResult;
+}
+
+interface EvaluatedCandidateRecord {
+  index: number;
+  thetaDeg: number;
+  phiDeg: number;
+  entryPoint: Vec3;
+  rationale: string;
+  collisionProbTotal: number;
+  minDistanceP95Mm: number;
+  pathLengthMm: number;
+  elapsedMs: number;
+  isWinner: boolean;
+}
+
+interface OptimizationIterationRecord {
+  iteration: number;
+  visualDiagnosis: string;
+  toolCallTrace: ToolCallTrace;
+  modelUsed: string;
+  candidates: EvaluatedCandidateRecord[];
+}
+
+type RedTeamStressTestMetrics = NonNullable<
+  RedTeamResponse["scenarios"][number]["stressTest"]
+>;
+
+interface ResolvedRedTeamScenario {
+  id: string;
+  name: string;
+  description: string;
+  perturbationOverrides: RedTeamResponse["scenarios"][number]["perturbationOverrides"];
+  stressTest: RedTeamStressTestMetrics;
+  evaluatedBy: "server" | "worker";
+}
+
+interface ResolvedRedTeamReport {
+  certificateId: string;
+  generatedAtIso: string;
+  scenarios: ResolvedRedTeamScenario[];
+  certificateSummary: string;
+  residualRiskNotes: string[];
+  overallStatus: RedTeamResponse["overallStatus"];
+  disclaimer: string;
+  modelUsed: string;
+}
+
+interface TraceLogEntry {
+  id: string;
+  timestamp: string;
+  kind: "info" | "tool" | "worker" | "success" | "warn" | "error";
+  title: string;
+  detail: string;
+}
+
+const DEFAULT_CONSTRAINT_PROMPT =
+  "Minimize vascular collision risk below 1% under 5mm downward gravity brain shift, 1.5mm entry registration error, and 1.0 deg angular error while keeping path length compact.";
+
+const QUICK_PROMPTS = [
+  "Strict vessel avoidance (<1% risk) with 6mm gravity brain shift and 1.5mm safety margin.",
+  "High registration uncertainty (2.2mm entry sigma, 1.5 deg angle) — prioritize wide clearance.",
+  "Compact path length while preserving <1% collision against tracts and ventricles.",
+];
+
+const FAILURE_FACTOR_LABELS: Record<FailureFactor, string> = {
+  brain_shift: "Gravity Brain Shift",
+  entry_registration: "Entry Registration",
+  angular_error: "Angular Deflection",
+  nominal_geometry: "Nominal Geometry",
+  none: "None (Clear)",
+};
+
+const VALID_FAILURE_FACTORS = new Set<FailureFactor>([
+  "brain_shift",
+  "entry_registration",
+  "angular_error",
+  "nominal_geometry",
+  "none",
+]);
+
+const CATEGORY_DOT_CLASS: Record<StructureCategory, string> = {
+  vessel: "bg-rose-400",
+  tract: "bg-sky-400",
+  ventricle: "bg-blue-400",
+  skull_boundary: "bg-slate-400",
+};
+
+const CATEGORY_BAR_CLASS: Record<StructureCategory, string> = {
+  vessel: "bg-rose-500",
+  tract: "bg-sky-400",
+  ventricle: "bg-blue-400",
+  skull_boundary: "bg-slate-400",
+};
+
+function nowTimeLabel(): string {
+  return new Date().toLocaleTimeString("en-US", {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function toFiniteNumber(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val === "string" && val.trim() !== "") {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function toVec3(val: unknown): Vec3 | null {
+  if (Array.isArray(val) && val.length === 3) {
+    const x = toFiniteNumber(val[0]);
+    const y = toFiniteNumber(val[1]);
+    const z = toFiniteNumber(val[2]);
+    if (x !== null && y !== null && z !== null) {
+      return [x, y, z];
+    }
+  }
+  return null;
+}
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function toFailureFactor(val: unknown): FailureFactor {
+  if (typeof val === "string" && VALID_FAILURE_FACTORS.has(val as FailureFactor)) {
+    return val as FailureFactor;
+  }
+  return "none";
+}
+
+function buildCompactTelemetry(r: MonteCarloResult): CompactTelemetry {
+  const cleanByStructure: Record<string, number> = {};
+  for (const [k, v] of Object.entries(r.collisionProbByStructure)) {
+    cleanByStructure[k] = clamp(Number.isFinite(v) ? v : 0, 0, 1);
+  }
+  return {
+    collisionProbTotal: clamp(r.collisionProbTotal, 0, 1),
+    collisionProbByStructure: cleanByStructure,
+    minDistanceP95Mm: Number.isFinite(r.minDistanceP95Mm)
+      ? r.minDistanceP95Mm
+      : 0,
+    pathLengthMm: Math.max(0.01, r.pathLengthMm),
+    dominantFailureFactor: r.dominantFailureFactor,
+  };
+}
+
+function parseCompiledConstraintsResponse(
+  payload: unknown,
+): CompiledConstraintsResponse | null {
+  if (!isRecord(payload)) return null;
+
+  const safetyMarginMm = toFiniteNumber(payload.safetyMarginMm);
+  const cannulaRadiusMm = toFiniteNumber(payload.cannulaRadiusMm);
+  const brainShiftMeanMm = toFiniteNumber(payload.brainShiftMeanMm);
+  const sigmaEntryMm = toFiniteNumber(payload.sigmaEntryMm);
+  const sigmaAngleDeg = toFiniteNumber(payload.sigmaAngleDeg);
+  const targetCollisionProbMax = toFiniteNumber(payload.targetCollisionProbMax);
+  const objWeights = isRecord(payload.objectiveWeights)
+    ? payload.objectiveWeights
+    : null;
+  const safety = objWeights ? toFiniteNumber(objWeights.safety) : null;
+  const pathLength = objWeights ? toFiniteNumber(objWeights.pathLength) : null;
+  const clearance = objWeights ? toFiniteNumber(objWeights.clearance) : null;
+
+  if (
+    safetyMarginMm === null ||
+    cannulaRadiusMm === null ||
+    brainShiftMeanMm === null ||
+    sigmaEntryMm === null ||
+    sigmaAngleDeg === null ||
+    targetCollisionProbMax === null ||
+    safety === null ||
+    pathLength === null ||
+    clearance === null ||
+    typeof payload.rationale !== "string" ||
+    typeof payload.modelUsed !== "string"
+  ) {
+    return null;
+  }
+
+  return {
+    safetyMarginMm: clamp(safetyMarginMm, 0.2, 8.0),
+    cannulaRadiusMm: clamp(cannulaRadiusMm, 0.5, 4.0),
+    brainShiftMeanMm: clamp(brainShiftMeanMm, 0, 15.0),
+    sigmaEntryMm: clamp(sigmaEntryMm, 0.1, 6.0),
+    sigmaAngleDeg: clamp(sigmaAngleDeg, 0.1, 5.0),
+    targetCollisionProbMax: clamp(targetCollisionProbMax, 0.001, 0.25),
+    objectiveWeights: {
+      safety: clamp(safety, 0, 1),
+      pathLength: clamp(pathLength, 0, 1),
+      clearance: clamp(clearance, 0, 1),
+    },
+    rationale: payload.rationale,
+    modelUsed: payload.modelUsed,
+  };
+}
+
+function parseOptimizeCorridorResponse(
+  payload: unknown,
+): OptimizeCorridorResponse | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !Array.isArray(payload.candidates) ||
+    typeof payload.visualDiagnosis !== "string" ||
+    !isRecord(payload.toolCallTrace) ||
+    typeof payload.modelUsed !== "string"
+  ) {
+    return null;
+  }
+
+  const candidates: OptimizeCorridorResponse["candidates"] = [];
+  for (const item of payload.candidates) {
+    if (!isRecord(item)) return null;
+    const thetaDeg = toFiniteNumber(item.thetaDeg);
+    const phiDeg = toFiniteNumber(item.phiDeg);
+    if (
+      thetaDeg === null ||
+      phiDeg === null ||
+      typeof item.rationale !== "string"
+    ) {
+      return null;
+    }
+    candidates.push({
+      thetaDeg: clamp(thetaDeg, 5, 82),
+      phiDeg: clamp(phiDeg, -180, 180),
+      rationale: item.rationale,
+    });
+  }
+  if (candidates.length === 0) return null;
+
+  const rawTrace = payload.toolCallTrace;
+  const traceArgs = isRecord(rawTrace.arguments) ? rawTrace.arguments : null;
+  const toolCallTrace: ToolCallTrace = {
+    toolName: "propose_candidate_corridors",
+    iteration: clamp(
+      Math.round(toFiniteNumber(rawTrace.iteration) ?? 1),
+      1,
+      3,
+    ),
+    timestampIso:
+      typeof rawTrace.timestampIso === "string"
+        ? rawTrace.timestampIso
+        : new Date().toISOString(),
+    modelUsed:
+      typeof rawTrace.modelUsed === "string"
+        ? rawTrace.modelUsed
+        : payload.modelUsed,
+    includedVisionSnapshot: Boolean(rawTrace.includedVisionSnapshot),
+    rawCandidateCount: Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(rawTrace.rawCandidateCount) ?? candidates.length,
+      ),
+    ),
+    clampedAdjustments: Math.max(
+      0,
+      Math.round(toFiniteNumber(rawTrace.clampedAdjustments) ?? 0),
+    ),
+    arguments: {
+      visualDiagnosis:
+        traceArgs && typeof traceArgs.visualDiagnosis === "string"
+          ? traceArgs.visualDiagnosis
+          : payload.visualDiagnosis,
+      candidates: candidates.map((c) => ({
+        thetaDeg: c.thetaDeg,
+        phiDeg: c.phiDeg,
+        rationale: c.rationale,
+      })),
+    },
+  };
+
+  return {
+    candidates,
+    visualDiagnosis: payload.visualDiagnosis,
+    toolCallTrace,
+    modelUsed: payload.modelUsed,
+  };
+}
+
+function parseRedTeamResponse(payload: unknown): RedTeamResponse | null {
+  if (!isRecord(payload)) return null;
+  if (
+    !Array.isArray(payload.scenarios) ||
+    payload.scenarios.length === 0 ||
+    typeof payload.certificateSummary !== "string" ||
+    !Array.isArray(payload.residualRiskNotes) ||
+    typeof payload.disclaimer !== "string" ||
+    typeof payload.modelUsed !== "string"
+  ) {
+    return null;
+  }
+
+  const overallStatus =
+    payload.overallStatus === "PASS" ||
+    payload.overallStatus === "CONDITIONAL_PASS" ||
+    payload.overallStatus === "FAIL"
+      ? payload.overallStatus
+      : null;
+  if (!overallStatus) return null;
+
+  const scenarios: RedTeamResponse["scenarios"] = [];
+  for (const item of payload.scenarios) {
+    if (!isRecord(item) || !isRecord(item.perturbationOverrides)) return null;
+    const ov = item.perturbationOverrides;
+    const sigmaEntryMm = toFiniteNumber(ov.sigmaEntryMm);
+    const sigmaAngleDeg = toFiniteNumber(ov.sigmaAngleDeg);
+    const brainShiftMeanMm = toFiniteNumber(ov.brainShiftMeanMm);
+    const brainShiftVector = toVec3(ov.brainShiftVector);
+    const safetyMarginMm = toFiniteNumber(ov.safetyMarginMm);
+
+    if (
+      typeof item.id !== "string" ||
+      typeof item.name !== "string" ||
+      typeof item.description !== "string" ||
+      sigmaEntryMm === null ||
+      sigmaAngleDeg === null ||
+      brainShiftMeanMm === null ||
+      brainShiftVector === null
+    ) {
+      return null;
+    }
+
+    let stressTest: RedTeamStressTestMetrics | undefined;
+    if (isRecord(item.stressTest)) {
+      const st = item.stressTest;
+      const numSamples = toFiniteNumber(st.numSamples);
+      const seed = toFiniteNumber(st.seed);
+      const collisionProbTotal = toFiniteNumber(st.collisionProbTotal);
+      const minDistanceP95Mm = toFiniteNumber(st.minDistanceP95Mm);
+      const pathLengthMm = toFiniteNumber(st.pathLengthMm);
+      const elapsedMs = toFiniteNumber(st.elapsedMs);
+      const byStructure: Record<string, number> = {};
+      if (isRecord(st.collisionProbByStructure)) {
+        for (const [k, v] of Object.entries(st.collisionProbByStructure)) {
+          const parsed = toFiniteNumber(v);
+          if (parsed !== null) byStructure[k] = clamp(parsed, 0, 1);
+        }
+      }
+      if (
+        numSamples !== null &&
+        seed !== null &&
+        collisionProbTotal !== null &&
+        minDistanceP95Mm !== null &&
+        pathLengthMm !== null &&
+        elapsedMs !== null &&
+        typeof st.passed === "boolean"
+      ) {
+        stressTest = {
+          numSamples: Math.max(1, Math.round(numSamples)),
+          seed: Math.trunc(seed),
+          collisionProbTotal: clamp(collisionProbTotal, 0, 1),
+          collisionProbByStructure: byStructure,
+          minDistanceP95Mm,
+          pathLengthMm: Math.max(0.01, pathLengthMm),
+          dominantFailureFactor: toFailureFactor(st.dominantFailureFactor),
+          elapsedMs: Math.max(0, elapsedMs),
+          passed: st.passed,
+        };
+      }
+    }
+
+    scenarios.push({
+      id: item.id,
+      name: item.name,
+      description: item.description,
+      perturbationOverrides: {
+        sigmaEntryMm: clamp(sigmaEntryMm, 0.1, 8.0),
+        sigmaAngleDeg: clamp(sigmaAngleDeg, 0.1, 6.0),
+        brainShiftMeanMm: clamp(brainShiftMeanMm, 0, 20.0),
+        brainShiftVector,
+        ...(safetyMarginMm !== null
+          ? { safetyMarginMm: clamp(safetyMarginMm, 0.2, 8.0) }
+          : {}),
+      },
+      ...(stressTest ? { stressTest } : {}),
+    });
+  }
+
+  const residualRiskNotes = payload.residualRiskNotes.filter(
+    (note): note is string => typeof note === "string" && note.trim().length > 0,
+  );
+
+  return {
+    scenarios,
+    certificateSummary: payload.certificateSummary,
+    residualRiskNotes,
+    overallStatus,
+    disclaimer: payload.disclaimer,
+    modelUsed: payload.modelUsed,
+  };
+}
+
+function riskColorClasses(prob: number): {
+  text: string;
+  badge: string;
+  border: string;
+} {
+  if (prob < 0.01) {
+    return {
+      text: "text-emerald-400",
+      badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40",
+      border: "border-emerald-500/30",
+    };
+  }
+  if (prob <= 0.15) {
+    return {
+      text: "text-amber-400",
+      badge: "bg-amber-500/15 text-amber-300 border-amber-500/40",
+      border: "border-amber-500/30",
+    };
+  }
+  return {
+    text: "text-rose-400",
+    badge: "bg-rose-500/15 text-rose-300 border-rose-500/40",
+    border: "border-rose-500/30",
+  };
+}
+
+interface SliderRowProps {
+  id: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  unit: string;
+  onChange: (next: number) => void;
+  disabled?: boolean;
+}
+
+function SliderRow({
+  id,
+  label,
+  value,
+  min,
+  max,
+  step,
+  unit,
+  onChange,
+  disabled,
+}: SliderRowProps) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <label htmlFor={id} className="text-slate-300">
+          {label}
+        </label>
+        <span className="font-mono font-medium text-cyan-300">
+          {value.toFixed(step >= 1 ? 0 : step >= 0.5 ? 1 : 2)}
+          {unit}
+        </span>
+      </div>
+      <input
+        id={id}
+        aria-label={label}
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+      />
+    </div>
+  );
+}
+
+export function SimForgeWorkbench() {
+  const initialPhantom = PHANTOMS[0]!;
+
+  const [phantomId, setPhantomId] = useState<PhantomId>(initialPhantom.id);
+  const phantom = useMemo(() => getPhantomById(phantomId), [phantomId]);
+
+  const [spherical, setSpherical] = useState<SphericalEntry>({
+    ...initialPhantom.naiveEntrySpherical,
+  });
+  const [params, setParams] = useState<PerturbationParams>({
+    ...initialPhantom.defaultParams,
+    brainShiftVector: [
+      ...initialPhantom.defaultParams.brainShiftVector,
+    ] as Vec3,
+  });
+
+  const [mode, setMode] = useState<SimulationMode>("stochastic");
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>("anterior");
+  const [cameraResetNonce, setCameraResetNonce] = useState(0);
+  const [showLabels, setShowLabels] = useState(false);
+
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [activeTab, setActiveTab] = useState<DrawerTab>("physics");
+
+  const [result, setResult] = useState<MonteCarloResult | null>(null);
+  const [workerRoundTripMs, setWorkerRoundTripMs] = useState<number>(0);
+  const [isSimulating, setIsSimulating] = useState(false);
+
+  // Gemini closed-loop state aligned 100% with M3 Zod contracts
+  const [constraintPrompt, setConstraintPrompt] = useState(
+    DEFAULT_CONSTRAINT_PROMPT,
+  );
+  const [userApiKey, setUserApiKey] = useState("");
+  const [compiledConstraints, setCompiledConstraints] =
+    useState<CompiledConstraintsResponse | null>(null);
+  const [isCompiling, setIsCompiling] = useState(false);
+  const [isOptimizing, setIsOptimizing] = useState(false);
+  const [isRedTeaming, setIsRedTeaming] = useState(false);
+
+  const [naiveBaseline, setNaiveBaseline] = useState<CorridorSnapshot | null>(
+    null,
+  );
+  const [optimizedWinner, setOptimizedWinner] =
+    useState<CorridorSnapshot | null>(null);
+  const [comparisonView, setComparisonView] =
+    useState<ComparisonView>("optimized");
+  const [optimizationIterations, setOptimizationIterations] = useState<
+    OptimizationIterationRecord[]
+  >([]);
+  const [selectedIterationIdx, setSelectedIterationIdx] = useState(0);
+  const [redTeamReport, setRedTeamReport] =
+    useState<ResolvedRedTeamReport | null>(null);
+  const [traceLogs, setTraceLogs] = useState<TraceLogEntry[]>([
+    {
+      id: "init",
+      timestamp: nowTimeLabel(),
+      kind: "info",
+      title: "Sandbox Initialized",
+      detail:
+        "Loaded Sylvian Fissure Corridor (Naive Entry). Switch Deterministic vs. Stochastic to expose hidden collision probability.",
+    },
+  ]);
+
+  const viewportRef = useRef<NeuroViewport3DHandle | null>(null);
+  const simRunIdRef = useRef(0);
+
+  const entryPoint = useMemo(
+    () =>
+      sphericalToEntryPoint(
+        spherical.thetaDeg,
+        spherical.phiDeg,
+        phantom.skullBoundary.radiusMm,
+        phantom.skullBoundary.center,
+      ),
+    [phantom.skullBoundary.center, phantom.skullBoundary.radiusMm, spherical],
+  );
+
+  const appendTrace = useCallback(
+    (kind: TraceLogEntry["kind"], title: string, detail: string) => {
+      setTraceLogs((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: nowTimeLabel(),
+          kind,
+          title,
+          detail,
+        },
+        ...prev.slice(0, 39),
+      ]);
+    },
+    [],
+  );
+
+  const buildRequest = useCallback(
+    (
+      overrideEntry?: Vec3,
+      overrideParams?: Partial<PerturbationParams>,
+    ): CorridorRequest => {
+      const merged: PerturbationParams = {
+        ...params,
+        ...overrideParams,
+        brainShiftVector: (overrideParams?.brainShiftVector ??
+          params.brainShiftVector) as Vec3,
+      };
+      return {
+        phantomId: phantom.id,
+        entryPoint: overrideEntry ?? entryPoint,
+        targetPoint: phantom.target.center,
+        cannulaRadiusMm: merged.cannulaRadiusMm,
+        safetyMarginMm: merged.safetyMarginMm,
+        numSamples: merged.numSamples,
+        sigmaEntryMm: merged.sigmaEntryMm,
+        sigmaAngleDeg: merged.sigmaAngleDeg,
+        brainShiftMeanMm: merged.brainShiftMeanMm,
+        brainShiftVector: merged.brainShiftVector,
+        seed: merged.seed,
+        maxVisualRays: 420,
+      };
+    },
+    [entryPoint, params, phantom.id, phantom.target.center],
+  );
+
+  // Trigger off-main-thread Web Worker simulation whenever geometry or physics change
+  useEffect(() => {
+    const runId = ++simRunIdRef.current;
+    const req = buildRequest();
+    setIsSimulating(true);
+    const t0 = performance.now();
+
+    runMonteCarloInWorker(req)
+      .then((res) => {
+        if (runId !== simRunIdRef.current) return;
+        setResult(res);
+        setWorkerRoundTripMs(performance.now() - t0);
+        setIsSimulating(false);
+      })
+      .catch((err) => {
+        if (runId !== simRunIdRef.current) return;
+        setIsSimulating(false);
+        appendTrace(
+          "error",
+          "Worker Simulation Failed",
+          err instanceof Error ? err.message : "Unknown simulation error",
+        );
+      });
+  }, [appendTrace, buildRequest]);
+
+  const handleSelectPhantom = useCallback(
+    (nextId: PhantomId) => {
+      const nextPhantom = getPhantomById(nextId);
+      setPhantomId(nextId);
+      setSpherical({ ...nextPhantom.naiveEntrySpherical });
+      setParams({
+        ...nextPhantom.defaultParams,
+        brainShiftVector: [
+          ...nextPhantom.defaultParams.brainShiftVector,
+        ] as Vec3,
+      });
+      setNaiveBaseline(null);
+      setOptimizedWinner(null);
+      setOptimizationIterations([]);
+      setSelectedIterationIdx(0);
+      setRedTeamReport(null);
+      setCompiledConstraints(null);
+      setCameraPreset("anterior");
+      setCameraResetNonce((n) => n + 1);
+      appendTrace(
+        "info",
+        `Loaded ${nextPhantom.name}`,
+        `Reset to Naive Corridor (θ=${nextPhantom.naiveEntrySpherical.thetaDeg}°, φ=${nextPhantom.naiveEntrySpherical.phiDeg}°).`,
+      );
+    },
+    [appendTrace],
+  );
+
+  const handleResetNaive = useCallback(() => {
+    setSpherical({ ...phantom.naiveEntrySpherical });
+    setParams({
+      ...phantom.defaultParams,
+      brainShiftVector: [...phantom.defaultParams.brainShiftVector] as Vec3,
+    });
+    setNaiveBaseline(null);
+    setOptimizedWinner(null);
+    setOptimizationIterations([]);
+    setSelectedIterationIdx(0);
+    setRedTeamReport(null);
+    setCameraResetNonce((n) => n + 1);
+    appendTrace(
+      "info",
+      "Reset to Naive Corridor",
+      `Restored θ=${phantom.naiveEntrySpherical.thetaDeg}°, φ=${phantom.naiveEntrySpherical.phiDeg}° and baseline stochastic parameters.`,
+    );
+  }, [appendTrace, phantom]);
+
+  const handleSelectCameraPreset = useCallback((preset: CameraPreset) => {
+    setCameraPreset(preset);
+    setCameraResetNonce((n) => n + 1);
+  }, []);
+
+  const buildHeaders = useCallback((): Record<string, string> => {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    const trimmedKey = userApiKey.trim();
+    if (trimmedKey.length > 0) {
+      headers["X-Gemini-Api-Key"] = trimmedKey;
+    }
+    return headers;
+  }, [userApiKey]);
+
+  const activeConstraintsSummary = useMemo(() => {
+    if (compiledConstraints) {
+      return `Target collisionProbTotal < ${(compiledConstraints.targetCollisionProbMax * 100).toFixed(2)}% | weights(safety=${compiledConstraints.objectiveWeights.safety.toFixed(2)}, pathLength=${compiledConstraints.objectiveWeights.pathLength.toFixed(2)}, clearance=${compiledConstraints.objectiveWeights.clearance.toFixed(2)}) | margin=${compiledConstraints.safetyMarginMm.toFixed(1)}mm | cannula=${compiledConstraints.cannulaRadiusMm.toFixed(1)}mm | shift=${compiledConstraints.brainShiftMeanMm.toFixed(1)}mm | sigmaEntry=${compiledConstraints.sigmaEntryMm.toFixed(1)}mm | sigmaAngle=${compiledConstraints.sigmaAngleDeg.toFixed(1)}deg. ${compiledConstraints.rationale}`;
+    }
+    return (
+      constraintPrompt.trim() ||
+      "Pre-clinical synthetic phantom corridor targeting <1% stochastic collision probability."
+    );
+  }, [compiledConstraints, constraintPrompt]);
+
+  const handleCompileConstraints = useCallback(async () => {
+    if (!constraintPrompt.trim() || isCompiling) return;
+    setIsCompiling(true);
+    appendTrace(
+      "tool",
+      "POST /api/gemini/compile-constraints",
+      `Compiling prompt for ${phantom.name}...`,
+    );
+
+    try {
+      const requestBody: CompileConstraintsRequest = {
+        prompt: constraintPrompt.trim(),
+        phantomId: phantom.id,
+        currentParams: {
+          safetyMarginMm: clamp(params.safetyMarginMm, 0, 10),
+          cannulaRadiusMm: clamp(params.cannulaRadiusMm, 0.2, 5),
+          brainShiftMeanMm: clamp(params.brainShiftMeanMm, 0, 20),
+          sigmaEntryMm: clamp(params.sigmaEntryMm, 0, 10),
+          sigmaAngleDeg: clamp(params.sigmaAngleDeg, 0, 10),
+        },
+      };
+
+      const response = await fetch("/api/gemini/compile-constraints", {
+        method: "POST",
+        headers: buildHeaders(),
+        body: JSON.stringify(requestBody),
+      });
+
+      const payload: unknown = await response.json().catch(() => null);
+      if (!response.ok) {
+        const errMsg =
+          isRecord(payload) && typeof payload.error === "string"
+            ? payload.error
+            : `HTTP ${response.status} from compile-constraints`;
+        throw new Error(errMsg);
+      }
+
+      const compiled = parseCompiledConstraintsResponse(payload);
+      if (!compiled) {
+        throw new Error("Invalid constraint schema returned by Gemini API.");
+      }
+
+      setCompiledConstraints(compiled);
+      setParams((prev) => ({
+        ...prev,
+        cannulaRadiusMm: compiled.cannulaRadiusMm,
+        safetyMarginMm: compiled.safetyMarginMm,
+        sigmaEntryMm: compiled.sigmaEntryMm,
+        sigmaAngleDeg: compiled.sigmaAngleDeg,
+        brainShiftMeanMm: compiled.brainShiftMeanMm,
+      }));
+
+      appendTrace(
+        "success",
+        `Constraints Compiled (${compiled.modelUsed})`,
+        `Target <${(compiled.targetCollisionProbMax * 100).toFixed(2)}% | weights S=${Math.round(compiled.objectiveWeights.safety * 100)}%/L=${Math.round(compiled.objectiveWeights.pathLength * 100)}%/C=${Math.round(compiled.objectiveWeights.clearance * 100)}% | shift=${compiled.brainShiftMeanMm.toFixed(1)}mm | margin=${compiled.safetyMarginMm.toFixed(1)}mm`,
+      );
+    } catch (err) {
+      appendTrace(
+        "error",
+        "Constraint Compilation Failed",
+        err instanceof Error ? err.message : "Failed to compile constraints",
+      );
+    } finally {
+      setIsCompiling(false);
+    }
+  }, [
+    appendTrace,
+    buildHeaders,
+    constraintPrompt,
+    isCompiling,
+    params,
+    phantom.id,
+    phantom.name,
+  ]);
+
+  const handleRunAutonomousOptimization = useCallback(async () => {
+    if (isOptimizing) return;
+    setIsOptimizing(true);
+    setMode("stochastic");
+    setRedTeamReport(null);
+    setOptimizationIterations([]);
+    setSelectedIterationIdx(0);
+
+    try {
+      let currentSpherical: SphericalEntry = { ...spherical };
+      let currentEntryPt: Vec3 = [...entryPoint] as Vec3;
+      let currentResult: MonteCarloResult =
+        result ?? (await runMonteCarloInWorker(buildRequest(currentEntryPt)));
+
+      const initialBaseline: CorridorSnapshot = {
+        spherical: { ...currentSpherical },
+        entryPoint: [...currentEntryPt] as Vec3,
+        result: currentResult,
+      };
+      setNaiveBaseline(initialBaseline);
+
+      const targetMaxProb =
+        compiledConstraints?.targetCollisionProbMax ?? 0.01;
+      const triedEntries: OptimizeCorridorRequest["triedEntries"] = [
+        {
+          thetaDeg: currentSpherical.thetaDeg,
+          phiDeg: currentSpherical.phiDeg,
+          collisionProbTotal: clamp(currentResult.collisionProbTotal, 0, 1),
+        },
+      ];
+      const collectedIterations: OptimizationIterationRecord[] = [];
+
+      appendTrace(
+        "tool",
+        "Autonomous Optimization Started",
+        `Baseline risk: ${(currentResult.collisionProbTotal * 100).toFixed(1)}% (dominant: ${FAILURE_FACTOR_LABELS[currentResult.dominantFailureFactor]}). Target: <${(targetMaxProb * 100).toFixed(2)}%.`,
+      );
+
+      let bestOverall: CorridorSnapshot = initialBaseline;
+
+      for (let iteration = 1; iteration <= 3; iteration++) {
+        const snapshotBase64 = viewportRef.current?.captureSnapshot() ?? null;
+        appendTrace(
+          "tool",
+          `Iter ${iteration}/3 — POST /api/gemini/optimize-corridor`,
+          `Sending WebGL PNG snapshot (${snapshotBase64 ? `${Math.round(snapshotBase64.length / 1024)} KB` : "none"}) + telemetry (${triedEntries.length} tried entries).`,
+        );
+
+        const requestBody: OptimizeCorridorRequest = {
+          phantomId: phantom.id,
+          currentEntry: {
+            thetaDeg: currentSpherical.thetaDeg,
+            phiDeg: currentSpherical.phiDeg,
+          },
+          telemetry: buildCompactTelemetry(currentResult),
+          ...(snapshotBase64 ? { canvasSnapshotBase64: snapshotBase64 } : {}),
+          iteration,
+          triedEntries: triedEntries.slice(-32),
+          constraintsSummary: activeConstraintsSummary.slice(0, 1200),
+        };
+
+        const response = await fetch("/api/gemini/optimize-corridor", {
+          method: "POST",
+          headers: buildHeaders(),
+          body: JSON.stringify(requestBody),
+        });
+
+        const payload: unknown = await response.json().catch(() => null);
+        if (!response.ok) {
+          const errMsg =
+            isRecord(payload) && typeof payload.error === "string"
+              ? payload.error
+              : `HTTP ${response.status} from optimize-corridor`;
+          throw new Error(errMsg);
+        }
+
+        const parsed = parseOptimizeCorridorResponse(payload);
+        if (!parsed) {
+          throw new Error(
+            "Invalid optimize-corridor response schema returned by Gemini API.",
+          );
+        }
+
+        appendTrace(
+          "info",
+          `Vision Diagnosis (Iter ${iteration} · ${parsed.modelUsed})`,
+          parsed.visualDiagnosis,
+        );
+
+        appendTrace(
+          "worker",
+          `${parsed.toolCallTrace.toolName} → Evaluating ${parsed.candidates.length} Candidates`,
+          parsed.candidates
+            .map(
+              (c, idx) =>
+                `#${idx + 1} (θ=${c.thetaDeg.toFixed(1)}°, φ=${c.phiDeg.toFixed(1)}°)`,
+            )
+            .join(" | "),
+        );
+
+        const evaluated: Array<{
+          index: number;
+          thetaDeg: number;
+          phiDeg: number;
+          entryPoint: Vec3;
+          rationale: string;
+          mc: MonteCarloResult;
+        }> = [];
+
+        for (let idx = 0; idx < parsed.candidates.length; idx++) {
+          const cand = parsed.candidates[idx]!;
+          const candEntryPt = sphericalToEntryPoint(
+            cand.thetaDeg,
+            cand.phiDeg,
+            phantom.skullBoundary.radiusMm,
+            phantom.skullBoundary.center,
+          );
+          const mc = await runMonteCarloInWorker(buildRequest(candEntryPt));
+          evaluated.push({
+            index: idx + 1,
+            thetaDeg: cand.thetaDeg,
+            phiDeg: cand.phiDeg,
+            entryPoint: candEntryPt,
+            rationale: cand.rationale,
+            mc,
+          });
+          triedEntries.push({
+            thetaDeg: cand.thetaDeg,
+            phiDeg: cand.phiDeg,
+            collisionProbTotal: clamp(mc.collisionProbTotal, 0, 1),
+          });
+        }
+
+        const ranked = [...evaluated].sort((a, b) => {
+          if (
+            Math.abs(a.mc.collisionProbTotal - b.mc.collisionProbTotal) > 1e-4
+          ) {
+            return a.mc.collisionProbTotal - b.mc.collisionProbTotal;
+          }
+          if (Math.abs(b.mc.minDistanceP95Mm - a.mc.minDistanceP95Mm) > 0.1) {
+            return b.mc.minDistanceP95Mm - a.mc.minDistanceP95Mm;
+          }
+          return a.mc.pathLengthMm - b.mc.pathLengthMm;
+        });
+
+        const winner = ranked[0]!;
+
+        const iterRecord: OptimizationIterationRecord = {
+          iteration,
+          visualDiagnosis: parsed.visualDiagnosis,
+          toolCallTrace: parsed.toolCallTrace,
+          modelUsed: parsed.modelUsed,
+          candidates: evaluated.map((ev) => ({
+            index: ev.index,
+            thetaDeg: ev.thetaDeg,
+            phiDeg: ev.phiDeg,
+            entryPoint: ev.entryPoint,
+            rationale: ev.rationale,
+            collisionProbTotal: ev.mc.collisionProbTotal,
+            minDistanceP95Mm: ev.mc.minDistanceP95Mm,
+            pathLengthMm: ev.mc.pathLengthMm,
+            elapsedMs: ev.mc.elapsedMs,
+            isWinner: ev.index === winner.index,
+          })),
+        };
+        collectedIterations.push(iterRecord);
+        setOptimizationIterations([...collectedIterations]);
+        setSelectedIterationIdx(collectedIterations.length - 1);
+
+        if (
+          winner.mc.collisionProbTotal <= bestOverall.result.collisionProbTotal
+        ) {
+          bestOverall = {
+            spherical: {
+              thetaDeg: winner.thetaDeg,
+              phiDeg: winner.phiDeg,
+            },
+            entryPoint: [...winner.entryPoint] as Vec3,
+            result: winner.mc,
+          };
+        }
+
+        currentSpherical = {
+          thetaDeg: winner.thetaDeg,
+          phiDeg: winner.phiDeg,
+        };
+        currentEntryPt = [...winner.entryPoint] as Vec3;
+        currentResult = winner.mc;
+
+        setSpherical(currentSpherical);
+        setResult(currentResult);
+
+        appendTrace(
+          winner.mc.collisionProbTotal < targetMaxProb ? "success" : "worker",
+          `Iter ${iteration} Winner: ${(winner.mc.collisionProbTotal * 100).toFixed(2)}% Risk`,
+          `θ=${winner.thetaDeg.toFixed(1)}°, φ=${winner.phiDeg.toFixed(1)}° | P95=${winner.mc.minDistanceP95Mm.toFixed(2)}mm | L=${winner.mc.pathLengthMm.toFixed(1)}mm — ${winner.rationale}`,
+        );
+
+        if (winner.mc.collisionProbTotal < targetMaxProb) {
+          break;
+        }
+
+        // Brief frame settle so next snapshot reflects updated 3D cloud
+        await new Promise((resolve) => setTimeout(resolve, 140));
+      }
+
+      setSpherical(bestOverall.spherical);
+      setResult(bestOverall.result);
+      setOptimizedWinner(bestOverall);
+      setComparisonView("optimized");
+    } catch (err) {
+      appendTrace(
+        "error",
+        "Autonomous Optimization Error",
+        err instanceof Error ? err.message : "Optimization failed",
+      );
+    } finally {
+      setIsOptimizing(false);
+    }
+  }, [
+    activeConstraintsSummary,
+    appendTrace,
+    buildHeaders,
+    buildRequest,
+    compiledConstraints,
+    entryPoint,
+    isOptimizing,
+    phantom.id,
+    phantom.skullBoundary.center,
+    phantom.skullBoundary.radiusMm,
+    result,
+    spherical,
+  ]);
+
+  const handleRunRedTeam = useCallback(async () => {
+    if (isRedTeaming) return;
+    setIsRedTeaming(true);
+
+    try {
+      const activeEntry: SphericalEntry = optimizedWinner
+        ? optimizedWinner.spherical
+        : spherical;
+      const activeEntryPt: Vec3 = optimizedWinner
+        ? optimizedWinner.entryPoint
+        : entryPoint;
+      const activeResult: MonteCarloResult =
+        optimizedWinner?.result ??
+        result ??
+        (await runMonteCarloInWorker(buildRequest(activeEntryPt)));
+
+      appendTrace(
+        "tool",
+        "POST /api/gemini/red-team",
+        `Requesting adversarial stress scenarios + server Monte Carlo verification for θ=${activeEntry.thetaDeg.toFixed(1)}°, φ=${activeEntry.phiDeg.toFixed(1)}°...`,
+      );
+
+      const requestBody: RedTeamRequest = {
+        phantomId: phantom.id,
+        winningEntry: {
+          thetaDeg: activeEntry.thetaDeg,
+          phiDeg: activeEntry.phiDeg,
+        },
+        baselineTelemetry: buildCompactTelemetry(activeResult),
+        constraintsSummary: activeConstraintsSummary.slice(0, 2000),
+        baseParams: {
+          cannulaRadiusMm: clamp(params.cannulaRadiusMm, 0.5, 4.0),
+          safetyMarginMm: clamp(params.safetyMarginMm, 0.2, 8.0),
+          numSamples: clamp(Math.round(params.numSamples), 500, 10000),
+          sigmaEntryMm: clamp(params.sigmaEntryMm, 0.1, 6.0),
+          sigmaAngleDeg: clamp(params.sigmaAngleDeg, 0.1, 5.0),
+          brainShiftMeanMm: clamp(params.brainShiftMeanMm, 0, 15.0),
+          brainShiftVector: [...params.brainShiftVector] as Vec3,
+          seed: Math.trunc(params.seed),
+        },
+        runServerStressTest: true,
+      };
+
+      const response = await fetch("/api/gemini/red-team", {
+        method: "POST",
+        headers: buildHeaders(),
+        body: JSON.stringify(requestBody),
+      });
+
+      const payload: unknown = await response.json().catch(() => null);
+      if (!response.ok) {
+        const errMsg =
+          isRecord(payload) && typeof payload.error === "string"
+            ? payload.error
+            : `HTTP ${response.status} from red-team`;
+        throw new Error(errMsg);
+      }
+
+      const parsed = parseRedTeamResponse(payload);
+      if (!parsed) {
+        throw new Error(
+          "Invalid red-team response schema returned by Gemini API.",
+        );
+      }
+
+      const resolvedScenarios: ResolvedRedTeamScenario[] = [];
+      for (let idx = 0; idx < parsed.scenarios.length; idx++) {
+        const sc = parsed.scenarios[idx]!;
+        let stressTest = sc.stressTest;
+        let evaluatedBy: "server" | "worker" = "server";
+
+        if (!stressTest) {
+          evaluatedBy = "worker";
+          const workerRes = await runMonteCarloInWorker(
+            buildRequest(activeEntryPt, {
+              sigmaEntryMm: sc.perturbationOverrides.sigmaEntryMm,
+              sigmaAngleDeg: sc.perturbationOverrides.sigmaAngleDeg,
+              brainShiftMeanMm: sc.perturbationOverrides.brainShiftMeanMm,
+              brainShiftVector: sc.perturbationOverrides.brainShiftVector,
+              safetyMarginMm:
+                sc.perturbationOverrides.safetyMarginMm ??
+                params.safetyMarginMm,
+              seed: params.seed + 1009 * (idx + 1),
+            }),
+          );
+          stressTest = {
+            numSamples: workerRes.numSamples,
+            seed: workerRes.seed,
+            collisionProbTotal: workerRes.collisionProbTotal,
+            collisionProbByStructure: { ...workerRes.collisionProbByStructure },
+            minDistanceP95Mm: workerRes.minDistanceP95Mm,
+            pathLengthMm: workerRes.pathLengthMm,
+            dominantFailureFactor: workerRes.dominantFailureFactor,
+            elapsedMs: workerRes.elapsedMs,
+            passed: workerRes.collisionProbTotal < 0.05,
+          };
+        }
+
+        resolvedScenarios.push({
+          id: sc.id,
+          name: sc.name,
+          description: sc.description,
+          perturbationOverrides: sc.perturbationOverrides,
+          stressTest,
+          evaluatedBy,
+        });
+
+        appendTrace(
+          stressTest.passed ? "success" : "warn",
+          `Red-Team [${evaluatedBy}]: ${sc.name} — ${stressTest.passed ? "PASS" : "BREACH"}`,
+          `Risk ${(stressTest.collisionProbTotal * 100).toFixed(2)}% | P95=${stressTest.minDistanceP95Mm.toFixed(2)}mm | shift=${sc.perturbationOverrides.brainShiftMeanMm.toFixed(1)}mm | σ_ang=${sc.perturbationOverrides.sigmaAngleDeg.toFixed(1)}°`,
+        );
+      }
+
+      const report: ResolvedRedTeamReport = {
+        certificateId: `SIMFORGE-${phantom.id.toUpperCase()}-${Date.now()}`,
+        generatedAtIso: new Date().toISOString(),
+        scenarios: resolvedScenarios,
+        certificateSummary: parsed.certificateSummary,
+        residualRiskNotes: parsed.residualRiskNotes,
+        overallStatus: parsed.overallStatus,
+        disclaimer: parsed.disclaimer,
+        modelUsed: parsed.modelUsed,
+      };
+
+      setRedTeamReport(report);
+      appendTrace(
+        report.overallStatus === "PASS" ? "success" : "warn",
+        `Geometric Robustness Certificate Issued (${report.overallStatus})`,
+        `${report.modelUsed} · Ready for JSON export.`,
+      );
+    } catch (err) {
+      appendTrace(
+        "error",
+        "Red-Team Stress Test Failed",
+        err instanceof Error ? err.message : "Red-team request failed",
+      );
+    } finally {
+      setIsRedTeaming(false);
+    }
+  }, [
+    activeConstraintsSummary,
+    appendTrace,
+    buildHeaders,
+    buildRequest,
+    entryPoint,
+    isRedTeaming,
+    optimizedWinner,
+    params,
+    phantom.id,
+    result,
+    spherical,
+  ]);
+
+  const handleToggleComparison = useCallback(
+    (view: ComparisonView) => {
+      setComparisonView(view);
+      if (view === "naive" && naiveBaseline) {
+        setSpherical({ ...naiveBaseline.spherical });
+      } else if (view === "optimized" && optimizedWinner) {
+        setSpherical({ ...optimizedWinner.spherical });
+      }
+    },
+    [naiveBaseline, optimizedWinner],
+  );
+
+  const handleDownloadCertificate = useCallback(() => {
+    const activeResult = optimizedWinner?.result ?? result;
+    if (!activeResult) return;
+
+    const activeEntry = optimizedWinner?.spherical ?? spherical;
+    const activeEntryPt = optimizedWinner?.entryPoint ?? entryPoint;
+    const targetMax = compiledConstraints?.targetCollisionProbMax ?? 0.01;
+
+    const certPayload = {
+      certificateId:
+        redTeamReport?.certificateId ??
+        `SIMFORGE-${phantom.id.toUpperCase()}-${Date.now()}`,
+      generatedAtIso:
+        redTeamReport?.generatedAtIso ?? new Date().toISOString(),
+      disclaimer: redTeamReport?.disclaimer ?? COMPLIANCE_DISCLAIMER,
+      phantomId: phantom.id,
+      phantomName: phantom.name,
+      atlasLabel: RESEARCH_ATLAS_LABEL,
+      nominalEntrySpherical: activeEntry,
+      nominalEntryPoint: activeEntryPt,
+      targetPoint: phantom.target.center,
+      baselineCollisionProb:
+        naiveBaseline?.result.collisionProbTotal ??
+        activeResult.collisionProbTotal,
+      optimizedCollisionProb: activeResult.collisionProbTotal,
+      optimizedMinDistanceP95Mm: activeResult.minDistanceP95Mm,
+      pathLengthMm: activeResult.pathLengthMm,
+      dominantFailureFactor: activeResult.dominantFailureFactor,
+      compiledConstraints,
+      optimizationIterations: optimizationIterations.map((it) => ({
+        iteration: it.iteration,
+        modelUsed: it.modelUsed,
+        visualDiagnosis: it.visualDiagnosis,
+        toolCallTrace: it.toolCallTrace,
+        evaluatedCandidates: it.candidates,
+      })),
+      overallStatus:
+        redTeamReport?.overallStatus ??
+        (activeResult.collisionProbTotal < targetMax
+          ? "CONDITIONAL_PASS"
+          : "FAIL"),
+      certificateSummary:
+        redTeamReport?.certificateSummary ??
+        "Geometric robustness snapshot exported from SimForge: Neuro-Corridor.",
+      residualRiskNotes: redTeamReport?.residualRiskNotes ?? [],
+      modelUsed: redTeamReport?.modelUsed ?? compiledConstraints?.modelUsed ?? null,
+      redTeamScenarios: (redTeamReport?.scenarios ?? []).map((sc) => ({
+        id: sc.id,
+        name: sc.name,
+        description: sc.description,
+        evaluatedBy: sc.evaluatedBy,
+        perturbationOverrides: sc.perturbationOverrides,
+        stressTest: sc.stressTest,
+      })),
+    };
+
+    const blob = new Blob([JSON.stringify(certPayload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `simforge-certificate-${phantom.id}-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [
+    compiledConstraints,
+    entryPoint,
+    naiveBaseline,
+    optimizationIterations,
+    optimizedWinner,
+    phantom.id,
+    phantom.name,
+    phantom.target.center,
+    redTeamReport,
+    result,
+    spherical,
+  ]);
+
+  const displayedRiskProb = useMemo(() => {
+    if (!result) return 0;
+    if (mode === "deterministic") {
+      return result.deterministicCollision ? 1 : 0;
+    }
+    return result.collisionProbTotal;
+  }, [mode, result]);
+
+  const riskColors = riskColorClasses(displayedRiskProb);
+
+  const sortedStructureRisks = useMemo(() => {
+    return phantom.structures
+      .map((s) => ({
+        structure: s,
+        prob: result?.collisionProbByStructure[s.id] ?? 0,
+      }))
+      .sort((a, b) => b.prob - a.prob);
+  }, [phantom.structures, result]);
+
+  const activeIteration =
+    optimizationIterations[
+      clamp(
+        selectedIterationIdx,
+        0,
+        Math.max(0, optimizationIterations.length - 1),
+      )
+    ] ?? null;
+
+  const isBusy = isCompiling || isOptimizing || isRedTeaming;
+
+  return (
+    <div className="relative flex flex-1 overflow-hidden bg-[#050914]">
+      {/* Full-Bleed Interactive 3D Viewport (~80%+ screen area) */}
+      <div className="absolute inset-0">
+        <NeuroViewport3D
+          ref={viewportRef}
+          phantom={phantom}
+          entryPoint={entryPoint}
+          targetPoint={phantom.target.center}
+          cannulaRadiusMm={params.cannulaRadiusMm}
+          safetyMarginMm={params.safetyMarginMm}
+          mode={mode}
+          result={result}
+          cameraPreset={cameraPreset}
+          cameraResetNonce={cameraResetNonce}
+          showLabels={showLabels}
+          brainShiftVector={params.brainShiftVector}
+          brainShiftMeanMm={params.brainShiftMeanMm}
+        />
+      </div>
+
+      {/* TOP-LEFT FLOATING CONTROL BAR */}
+      <div className="pointer-events-none absolute left-3 top-3 z-20 flex max-w-[calc(100vw-24px)] flex-col gap-2 pr-12 lg:max-w-[calc(100vw-380px)]">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-slate-800/85 bg-slate-950/78 px-3 py-2 shadow-2xl backdrop-blur-md">
+          {/* Brand title */}
+          <div className="mr-1 flex items-center gap-2 border-r border-slate-800 pr-3">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-cyan-500/15 ring-1 ring-cyan-400/40">
+              <Cpu className="h-4 w-4 text-cyan-400" />
+            </div>
+            <div className="leading-tight">
+              <div className="text-xs font-semibold tracking-tight text-white">
+                SimForge
+              </div>
+              <div className="font-mono text-[10px] text-cyan-400">
+                Neuro-Corridor
+              </div>
+            </div>
+          </div>
+
+          {/* Phantom Selector */}
+          <div className="flex items-center gap-1 rounded-lg bg-slate-900/90 p-0.5 ring-1 ring-slate-800">
+            {PHANTOMS.map((p) => {
+              const active = p.id === phantomId;
+              const shortLabel =
+                p.id === "phantom-sylvian"
+                  ? "Sylvian"
+                  : p.id === "phantom-skullbase"
+                    ? "Skull Base"
+                    : "Ventricular";
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleSelectPhantom(p.id)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                    active
+                      ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40"
+                      : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                  }`}
+                >
+                  {shortLabel}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Mode Switch: Deterministic vs Stochastic Monte Carlo */}
+          <div className="flex items-center gap-1 rounded-lg bg-slate-900/90 p-0.5 ring-1 ring-slate-800">
+            <button
+              type="button"
+              onClick={() => setMode("deterministic")}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                mode === "deterministic"
+                  ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40"
+                  : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+              }`}
+            >
+              <Eye className="h-3 w-3" />
+              Deterministic
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("stochastic")}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                mode === "stochastic"
+                  ? "bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40"
+                  : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+              }`}
+            >
+              <Activity className="h-3 w-3" />
+              Stochastic Monte Carlo ({params.numSamples.toLocaleString()} rays)
+            </button>
+          </div>
+        </div>
+
+        {/* Second compact row: Camera Presets + Labels + Reset */}
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-1 rounded-lg border border-slate-800/80 bg-slate-950/75 px-2 py-1 backdrop-blur-md">
+            <Camera className="mr-1 h-3.5 w-3.5 text-slate-400" />
+            {(
+              [
+                ["anterior", "Anterior"],
+                ["lateral", "Lateral"],
+                ["superior", "Superior"],
+                ["corridor", "Corridor"],
+              ] as const
+            ).map(([presetId, label]) => (
+              <button
+                key={presetId}
+                type="button"
+                onClick={() => handleSelectCameraPreset(presetId)}
+                className={`rounded px-2 py-0.5 text-[11px] font-medium transition ${
+                  cameraPreset === presetId
+                    ? "bg-slate-800 text-white ring-1 ring-slate-600"
+                    : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowLabels((s) => !s)}
+            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium backdrop-blur-md transition ${
+              showLabels
+                ? "border-cyan-500/40 bg-cyan-950/70 text-cyan-200"
+                : "border-slate-800/80 bg-slate-950/75 text-slate-300 hover:bg-slate-900"
+            }`}
+          >
+            <Tag className="h-3 w-3" />
+            Labels
+          </button>
+
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={handleResetNaive}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-950/75 px-2.5 py-1 text-[11px] font-medium text-slate-200 backdrop-blur-md transition hover:border-slate-700 hover:bg-slate-900 disabled:opacity-50"
+          >
+            <RotateCcw className="h-3 w-3 text-amber-400" />
+            Reset Naive Corridor
+          </button>
+        </div>
+      </div>
+
+      {/* BOTTOM-LEFT COMPACT LIVE GEOMETRY READOUT */}
+      <aside className="pointer-events-auto absolute bottom-3 left-3 z-20 w-[315px] max-w-[calc(100vw-24px)] rounded-xl border border-slate-800/85 bg-slate-950/80 p-3 shadow-2xl backdrop-blur-md">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              <span>
+                {mode === "deterministic"
+                  ? "Deterministic Straight-Line"
+                  : "Stochastic Collision Risk"}
+              </span>
+              {isSimulating && (
+                <Loader2 className="h-3 w-3 animate-spin text-cyan-400" />
+              )}
+            </div>
+            <div className="mt-0.5 flex items-baseline gap-2">
+              <span
+                data-testid="risk-percentage"
+                className={`font-mono text-2xl font-bold tracking-tight ${riskColors.text}`}
+              >
+                {result ? `${(displayedRiskProb * 100).toFixed(1)}%` : "—"}
+              </span>
+              <span
+                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${riskColors.badge}`}
+              >
+                {!result
+                  ? "COMPUTING"
+                  : displayedRiskProb < 0.01
+                    ? "SAFE (<1%)"
+                    : displayedRiskProb <= 0.15
+                      ? "ELEVATED"
+                      : "HIGH RISK"}
+              </span>
+            </div>
+          </div>
+
+          <div className="text-right font-mono text-[10px] text-slate-400">
+            <div>Worker</div>
+            <div className="text-cyan-300">
+              {result ? `${result.elapsedMs.toFixed(1)} ms` : "—"}
+            </div>
+            {workerRoundTripMs > 0 && (
+              <div className="text-[9px] text-slate-500">
+                RTT {workerRoundTripMs.toFixed(0)} ms
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Hidden stochastic risk callout when in Deterministic mode */}
+        {mode === "deterministic" &&
+          result &&
+          !result.deterministicCollision &&
+          result.collisionProbTotal >= 0.05 && (
+            <button
+              type="button"
+              onClick={() => setMode("stochastic")}
+              className="mt-2 flex w-full items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-left text-[11px] text-rose-200 transition hover:bg-rose-500/20"
+            >
+              <span>
+                Hidden Stochastic Risk:{" "}
+                <strong className="font-mono text-rose-300">
+                  {(result.collisionProbTotal * 100).toFixed(1)}%
+                </strong>
+              </span>
+              <span className="font-mono text-[10px] underline">Reveal →</span>
+            </button>
+          )}
+
+        {/* Compact geometry KPI grid */}
+        <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/60 p-2 font-mono text-[10px]">
+          <div>
+            <div className="text-[9px] uppercase text-slate-400">
+              {mode === "deterministic" ? "Det. Clear" : "P95 Dist"}
+            </div>
+            <div
+              className={`mt-0.5 text-xs font-semibold ${
+                result &&
+                (mode === "deterministic"
+                  ? result.deterministicMinClearanceMm
+                  : result.minDistanceP95Mm) > 0
+                  ? "text-emerald-300"
+                  : "text-rose-300"
+              }`}
+            >
+              {result
+                ? `${(mode === "deterministic"
+                    ? result.deterministicMinClearanceMm
+                    : result.minDistanceP95Mm
+                  ).toFixed(2)} mm`
+                : "—"}
+            </div>
+          </div>
+          <div>
+            <div className="text-[9px] uppercase text-slate-400">Path Len</div>
+            <div className="mt-0.5 text-xs font-semibold text-slate-100">
+              {result ? `${result.pathLengthMm.toFixed(1)} mm` : "—"}
+            </div>
+          </div>
+          <div>
+            <div className="text-[9px] uppercase text-slate-400">Factor</div>
+            <div className="mt-0.5 truncate text-[11px] font-semibold text-amber-300">
+              {result
+                ? FAILURE_FACTOR_LABELS[result.dominantFailureFactor]
+                : "—"}
+            </div>
+          </div>
+        </div>
+
+        {/* Per-structure risk breakdown */}
+        <div className="mt-2.5">
+          <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+            <span className="font-medium uppercase tracking-wider">
+              Per-Structure Breakdown
+            </span>
+            <span className="font-mono text-[9px] text-slate-500">
+              θ={spherical.thetaDeg.toFixed(1)}° φ={spherical.phiDeg.toFixed(1)}°
+            </span>
+          </div>
+          <div className="max-h-28 space-y-1 overflow-y-auto pr-1">
+            {sortedStructureRisks.map(({ structure, prob }) => {
+              const pct = prob * 100;
+              return (
+                <div
+                  key={structure.id}
+                  className="flex items-center gap-2 text-[10px]"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${CATEGORY_DOT_CLASS[structure.category]}`}
+                  />
+                  <span className="min-w-0 flex-1 truncate text-slate-300">
+                    {structure.name.replace(/^Synthetic\s+/i, "")}
+                  </span>
+                  <div className="h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full rounded-full transition-all duration-150 ${CATEGORY_BAR_CLASS[structure.category]}`}
+                      style={{ width: `${Math.min(100, pct)}%` }}
+                    />
+                  </div>
+                  <span
+                    className={`w-10 text-right font-mono ${
+                      pct >= 1 ? "font-semibold text-rose-300" : "text-slate-500"
+                    }`}
+                  >
+                    {pct.toFixed(1)}%
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </aside>
+
+      {/* RIGHT FLOATING COLLAPSIBLE DRAWER (~340px wide) */}
+      <div className="pointer-events-none absolute bottom-3 right-3 top-3 z-30 flex items-start gap-2">
+        {/* Collapse / Expand toggle button */}
+        <button
+          type="button"
+          onClick={() => setDrawerOpen((o) => !o)}
+          title={drawerOpen ? "Collapse Control Drawer" : "Expand Control Drawer"}
+          className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-xl border border-slate-800/85 bg-slate-950/80 text-slate-200 shadow-lg backdrop-blur-md transition hover:border-cyan-500/50 hover:text-cyan-300"
+        >
+          {drawerOpen ? (
+            <ChevronRight className="h-4 w-4" />
+          ) : (
+            <ChevronLeft className="h-4 w-4" />
+          )}
+        </button>
+
+        {drawerOpen && (
+          <aside className="pointer-events-auto flex max-h-full w-[340px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
+            {/* Drawer Tab Header */}
+            <div className="grid grid-cols-2 border-b border-slate-800/90 bg-slate-900/50 p-1">
+              <button
+                type="button"
+                onClick={() => setActiveTab("physics")}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+                  activeTab === "physics"
+                    ? "bg-slate-800 text-white shadow"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-400" />
+                Physics & Geometry
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("gemini")}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+                  activeTab === "gemini"
+                    ? "bg-slate-800 text-white shadow"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+                Gemini Closed-Loop
+              </button>
+            </div>
+
+            {/* Drawer Body */}
+            <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+              {activeTab === "physics" ? (
+                <>
+                  {/* Phantom Summary */}
+                  <div className="rounded-lg border border-slate-800/80 bg-slate-900/55 p-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-white">
+                        {phantom.name}
+                      </span>
+                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300">
+                        R={phantom.skullBoundary.radiusMm}mm
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                      {phantom.subtitle}
+                    </p>
+                  </div>
+
+                  {/* Entry Spherical Coordinates */}
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <Layers className="h-3 w-3 text-cyan-400" />
+                      Corridor Entry Angles
+                    </div>
+                    <SliderRow
+                      id="slider-theta"
+                      label="Polar Angle (θ — Superior → Lateral)"
+                      value={spherical.thetaDeg}
+                      min={5}
+                      max={82}
+                      step={0.5}
+                      unit="°"
+                      disabled={isBusy}
+                      onChange={(thetaDeg) =>
+                        setSpherical((prev) => ({ ...prev, thetaDeg }))
+                      }
+                    />
+                    <SliderRow
+                      id="slider-phi"
+                      label="Azimuth Angle (φ — XZ Plane)"
+                      value={spherical.phiDeg}
+                      min={-180}
+                      max={180}
+                      step={1}
+                      unit="°"
+                      disabled={isBusy}
+                      onChange={(phiDeg) =>
+                        setSpherical((prev) => ({ ...prev, phiDeg }))
+                      }
+                    />
+                  </div>
+
+                  {/* Stochastic Perturbation Parameters */}
+                  <div className="space-y-3 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <Zap className="h-3 w-3 text-amber-400" />
+                      Stochastic Perturbation Physics
+                    </div>
+                    <SliderRow
+                      id="slider-brain-shift"
+                      label="Brain Shift Mean (Gravity Drift)"
+                      value={params.brainShiftMeanMm}
+                      min={0}
+                      max={15}
+                      step={0.25}
+                      unit=" mm"
+                      disabled={isBusy}
+                      onChange={(brainShiftMeanMm) =>
+                        setParams((prev) => ({ ...prev, brainShiftMeanMm }))
+                      }
+                    />
+                    <SliderRow
+                      id="slider-sigma-entry"
+                      label="Entry Registration Noise (σ_entry)"
+                      value={params.sigmaEntryMm}
+                      min={0}
+                      max={6}
+                      step={0.1}
+                      unit=" mm"
+                      disabled={isBusy}
+                      onChange={(sigmaEntryMm) =>
+                        setParams((prev) => ({ ...prev, sigmaEntryMm }))
+                      }
+                    />
+                    <SliderRow
+                      id="slider-sigma-angle"
+                      label="Insertion Angular Noise (σ_angle)"
+                      value={params.sigmaAngleDeg}
+                      min={0}
+                      max={5}
+                      step={0.1}
+                      unit="°"
+                      disabled={isBusy}
+                      onChange={(sigmaAngleDeg) =>
+                        setParams((prev) => ({ ...prev, sigmaAngleDeg }))
+                      }
+                    />
+                    <SliderRow
+                      id="slider-safety-margin"
+                      label="Safety Clearance Margin"
+                      value={params.safetyMarginMm}
+                      min={0}
+                      max={8}
+                      step={0.1}
+                      unit=" mm"
+                      disabled={isBusy}
+                      onChange={(safetyMarginMm) =>
+                        setParams((prev) => ({ ...prev, safetyMarginMm }))
+                      }
+                    />
+                  </div>
+
+                  {/* Live 3D Coordinate Readout & Legend */}
+                  <div className="space-y-2 border-t border-slate-800/80 pt-3 font-mono text-[10px]">
+                    <div className="flex justify-between text-slate-400">
+                      <span>Entry XYZ:</span>
+                      <span className="text-slate-200">
+                        [{entryPoint.map((v) => v.toFixed(1)).join(", ")}] mm
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-slate-400">
+                      <span>Target XYZ:</span>
+                      <span className="text-emerald-300">
+                        [
+                        {phantom.target.center
+                          .map((v) => v.toFixed(1))
+                          .join(", ")}
+                        ] mm
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1 text-[10px] text-slate-400">
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-rose-400" />
+                        Vessel
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-sky-400" />
+                        Tract
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-blue-400" />
+                        Ventricle
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                        Target
+                      </span>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* Natural-Language Robotics Constraint Input */}
+                  <div className="space-y-2">
+                    <label
+                      htmlFor="simforge-constraints"
+                      className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400"
+                    >
+                      Natural-Language Geometry Constraints
+                    </label>
+                    <textarea
+                      id="simforge-constraints"
+                      rows={3}
+                      value={constraintPrompt}
+                      disabled={isBusy}
+                      onChange={(e) => setConstraintPrompt(e.target.value)}
+                      placeholder="Describe vessel avoidance priority, brain shift tolerance, or margin constraints..."
+                      className="w-full resize-none rounded-lg border border-slate-700/80 bg-slate-900/90 p-2 text-xs text-slate-100 placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+                    />
+                    <div className="flex flex-wrap gap-1">
+                      {QUICK_PROMPTS.map((q, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setConstraintPrompt(q)}
+                          className="rounded border border-slate-800 bg-slate-900/70 px-1.5 py-0.5 text-[10px] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                        >
+                          Preset {idx + 1}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Optional User Gemini API Key (component state only) */}
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="simforge-api-key"
+                      className="flex items-center gap-1 text-[10px] font-medium text-slate-400"
+                    >
+                      <KeyRound className="h-3 w-3 text-slate-500" />
+                      Optional Gemini API Key (session memory only)
+                    </label>
+                    <input
+                      id="simforge-api-key"
+                      type="password"
+                      value={userApiKey}
+                      onChange={(e) => setUserApiKey(e.target.value)}
+                      placeholder="Leave blank to use server GEMINI_API_KEY"
+                      autoComplete="off"
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 placeholder-slate-500 focus:border-violet-400 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* 3 Closed-Loop Action Buttons */}
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={isBusy || !constraintPrompt.trim()}
+                      onClick={handleCompileConstraints}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isCompiling ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      )}
+                      Compile Constraints
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={handleRunAutonomousOptimization}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-600 px-3 py-2.5 text-xs font-semibold text-white shadow-lg shadow-violet-950/50 transition hover:from-violet-500 hover:to-cyan-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isOptimizing ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                      )}
+                      Run Autonomous Optimization (Vision + Tool Calling)
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={handleRunRedTeam}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isRedTeaming ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                      )}
+                      Run Red-Team Stress Test
+                    </button>
+                  </div>
+
+                  {/* Compiled Constraints Readout */}
+                  {compiledConstraints && (
+                    <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-cyan-950/20 p-2.5 text-[10px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold uppercase tracking-wider text-cyan-300">
+                          Compiled Constraints
+                        </span>
+                        <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] text-cyan-200">
+                          {compiledConstraints.modelUsed}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 font-mono text-[9px]">
+                        <div className="rounded bg-slate-950/70 px-1.5 py-1">
+                          <div className="text-slate-400">Target Risk</div>
+                          <div className="text-emerald-300">
+                            &lt;
+                            {(
+                              compiledConstraints.targetCollisionProbMax * 100
+                            ).toFixed(2)}
+                            %
+                          </div>
+                        </div>
+                        <div className="rounded bg-slate-950/70 px-1.5 py-1">
+                          <div className="text-slate-400">Shift / Margin</div>
+                          <div className="text-slate-100">
+                            {compiledConstraints.brainShiftMeanMm.toFixed(1)}/
+                            {compiledConstraints.safetyMarginMm.toFixed(1)}mm
+                          </div>
+                        </div>
+                        <div className="rounded bg-slate-950/70 px-1.5 py-1">
+                          <div className="text-slate-400">Weights S/L/C</div>
+                          <div className="text-cyan-200">
+                            {Math.round(
+                              compiledConstraints.objectiveWeights.safety * 100,
+                            )}
+                            /
+                            {Math.round(
+                              compiledConstraints.objectiveWeights.pathLength *
+                                100,
+                            )}
+                            /
+                            {Math.round(
+                              compiledConstraints.objectiveWeights.clearance *
+                                100,
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <p className="leading-snug text-slate-300">
+                        {compiledConstraints.rationale}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Before / After Comparison Toggle */}
+                  {naiveBaseline && optimizedWinner && (
+                    <div className="space-y-2 rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                          Before / After Comparison
+                        </span>
+                        <div className="flex rounded-md bg-slate-900 p-0.5 ring-1 ring-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleComparison("naive")}
+                            className={`rounded px-2 py-0.5 text-[10px] font-medium transition ${
+                              comparisonView === "naive"
+                                ? "bg-rose-500/25 text-rose-200"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Naive
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleComparison("optimized")}
+                            className={`rounded px-2 py-0.5 text-[10px] font-medium transition ${
+                              comparisonView === "optimized"
+                                ? "bg-emerald-500/25 text-emerald-200"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Optimized
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 font-mono text-[10px]">
+                        <div className="rounded bg-slate-950/70 p-1.5">
+                          <div className="text-[9px] text-slate-400">Naive</div>
+                          <div className="text-rose-300">
+                            {(
+                              naiveBaseline.result.collisionProbTotal * 100
+                            ).toFixed(1)}
+                            % risk
+                          </div>
+                          <div className="text-slate-400">
+                            P95{" "}
+                            {naiveBaseline.result.minDistanceP95Mm.toFixed(1)}mm
+                          </div>
+                        </div>
+                        <div className="rounded bg-slate-950/70 p-1.5">
+                          <div className="text-[9px] text-slate-400">
+                            Optimized
+                          </div>
+                          <div className="text-emerald-300">
+                            {(
+                              optimizedWinner.result.collisionProbTotal * 100
+                            ).toFixed(2)}
+                            % risk
+                          </div>
+                          <div className="text-slate-400">
+                            P95{" "}
+                            {optimizedWinner.result.minDistanceP95Mm.toFixed(1)}
+                            mm
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Vision Diagnosis, Tool-Call Trace & 4 Worker-Evaluated Candidates */}
+                  {activeIteration && (
+                    <div className="space-y-2 rounded-lg border border-violet-500/30 bg-violet-950/20 p-2.5 text-[10px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold uppercase tracking-wider text-violet-300">
+                          Vision &amp; Tool-Call Candidates
+                        </span>
+                        <div className="flex gap-1">
+                          {optimizationIterations.map((it, idx) => (
+                            <button
+                              key={it.iteration}
+                              type="button"
+                              onClick={() => setSelectedIterationIdx(idx)}
+                              className={`rounded px-1.5 py-0.5 font-mono text-[9px] transition ${
+                                idx === selectedIterationIdx
+                                  ? "bg-violet-500/30 text-violet-100 ring-1 ring-violet-400/50"
+                                  : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              Iter {it.iteration}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Visual diagnosis */}
+                      <p className="rounded border border-slate-800/80 bg-slate-950/60 p-1.5 leading-snug text-slate-200">
+                        {activeIteration.visualDiagnosis}
+                      </p>
+
+                      {/* Tool call trace badges */}
+                      <div className="flex flex-wrap items-center gap-1 font-mono text-[9px] text-slate-300">
+                        <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-violet-200">
+                          {activeIteration.toolCallTrace.toolName}
+                        </span>
+                        <span className="rounded bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                          {activeIteration.toolCallTrace.modelUsed}
+                        </span>
+                        <span className="rounded bg-slate-900 px-1.5 py-0.5 text-cyan-300">
+                          Vision:{" "}
+                          {activeIteration.toolCallTrace.includedVisionSnapshot
+                            ? "PNG"
+                            : "Telemetry"}
+                        </span>
+                        {activeIteration.toolCallTrace.clampedAdjustments >
+                          0 && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
+                            Clamped:{" "}
+                            {activeIteration.toolCallTrace.clampedAdjustments}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* 4 evaluated candidates */}
+                      <div className="space-y-1">
+                        {activeIteration.candidates.map((cand) => (
+                          <button
+                            key={cand.index}
+                            type="button"
+                            onClick={() =>
+                              setSpherical({
+                                thetaDeg: cand.thetaDeg,
+                                phiDeg: cand.phiDeg,
+                              })
+                            }
+                            className={`w-full rounded border px-2 py-1.5 text-left transition ${
+                              cand.isWinner
+                                ? "border-emerald-500/45 bg-emerald-950/30 hover:bg-emerald-950/45"
+                                : "border-slate-800/80 bg-slate-950/60 hover:border-slate-700"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 font-mono">
+                              <span className="text-slate-200">
+                                #{cand.index} θ={cand.thetaDeg.toFixed(1)}° φ=
+                                {cand.phiDeg.toFixed(1)}°
+                                {cand.isWinner && (
+                                  <span className="ml-1.5 rounded bg-emerald-500/25 px-1 py-0.5 text-[8px] font-bold text-emerald-300">
+                                    BEST
+                                  </span>
+                                )}
+                              </span>
+                              <span
+                                className={
+                                  cand.collisionProbTotal < 0.01
+                                    ? "font-semibold text-emerald-300"
+                                    : cand.collisionProbTotal <= 0.15
+                                      ? "font-semibold text-amber-300"
+                                      : "font-semibold text-rose-300"
+                                }
+                              >
+                                {(cand.collisionProbTotal * 100).toFixed(2)}%
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center justify-between font-mono text-[9px] text-slate-400">
+                              <span>P95 {cand.minDistanceP95Mm.toFixed(2)}mm</span>
+                              <span>L {cand.pathLengthMm.toFixed(1)}mm</span>
+                              <span>{cand.elapsedMs.toFixed(1)}ms</span>
+                            </div>
+                            <p className="mt-0.5 line-clamp-2 text-[9px] leading-snug text-slate-400">
+                              {cand.rationale}
+                            </p>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Red-Team Stress Test & Geometric Robustness Certificate */}
+                  {redTeamReport && (
+                    <div className="space-y-2 rounded-lg border border-amber-500/30 bg-slate-900/70 p-2.5 text-[10px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold uppercase tracking-wider text-amber-300">
+                          Red-Team &amp; Certificate
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <span className="rounded bg-slate-950 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">
+                            {redTeamReport.modelUsed}
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                              redTeamReport.overallStatus === "PASS"
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : redTeamReport.overallStatus ===
+                                    "CONDITIONAL_PASS"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-rose-500/20 text-rose-300"
+                            }`}
+                          >
+                            {redTeamReport.overallStatus}
+                          </span>
+                        </div>
+                      </div>
+
+                      {redTeamReport.scenarios.map((sc) => (
+                        <div
+                          key={sc.id}
+                          className="space-y-1 rounded border border-slate-800/90 bg-slate-950/70 p-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-semibold text-slate-100">
+                              {sc.name}
+                            </span>
+                            <span
+                              className={`shrink-0 font-mono font-semibold ${
+                                sc.stressTest.passed
+                                  ? "text-emerald-400"
+                                  : "text-rose-400"
+                              }`}
+                            >
+                              {(sc.stressTest.collisionProbTotal * 100).toFixed(
+                                2,
+                              )}
+                              % {sc.stressTest.passed ? "PASS" : "FAIL"}
+                            </span>
+                          </div>
+                          <p className="leading-snug text-slate-400">
+                            {sc.description}
+                          </p>
+                          <div className="flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-[9px] text-slate-400">
+                            <span>
+                              shift={sc.perturbationOverrides.brainShiftMeanMm}mm
+                            </span>
+                            <span>
+                              σ_e={sc.perturbationOverrides.sigmaEntryMm}mm
+                            </span>
+                            <span>
+                              σ_a={sc.perturbationOverrides.sigmaAngleDeg}°
+                            </span>
+                            <span className="text-cyan-300">
+                              P95={sc.stressTest.minDistanceP95Mm.toFixed(2)}mm
+                            </span>
+                            <span>
+                              ({sc.evaluatedBy} · {sc.stressTest.elapsedMs.toFixed(1)}ms)
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+
+                      <div className="rounded border border-slate-800/80 bg-slate-950/60 p-2">
+                        <div className="font-mono text-[9px] uppercase tracking-wider text-slate-400">
+                          Certificate Summary
+                        </div>
+                        <p className="mt-0.5 leading-snug text-slate-200">
+                          {redTeamReport.certificateSummary}
+                        </p>
+                      </div>
+
+                      {redTeamReport.residualRiskNotes.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="font-mono text-[9px] uppercase tracking-wider text-slate-400">
+                            Residual Risk Notes
+                          </div>
+                          <ul className="list-disc space-y-0.5 pl-4 text-slate-300">
+                            {redTeamReport.residualRiskNotes.map(
+                              (note, idx) => (
+                                <li key={idx} className="leading-snug">
+                                  {note}
+                                </li>
+                              ),
+                            )}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Download JSON Robustness Certificate */}
+                  <button
+                    type="button"
+                    disabled={!result}
+                    onClick={handleDownloadCertificate}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-900/90 px-3 py-2 text-[11px] font-medium text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-40"
+                  >
+                    {redTeamReport ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5 text-slate-400" />
+                    )}
+                    Download JSON Robustness Certificate
+                  </button>
+
+                  {/* Live Gemini Tool-Call Trace Log */}
+                  <div className="space-y-1.5 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <Terminal className="h-3 w-3 text-violet-400" />
+                        Live Tool-Call Trace
+                      </span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        {traceLogs.length} events
+                      </span>
+                    </div>
+                    <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                      {traceLogs.map((log) => {
+                        const accent =
+                          log.kind === "success"
+                            ? "border-emerald-500/35 bg-emerald-950/25 text-emerald-200"
+                            : log.kind === "error"
+                              ? "border-rose-500/40 bg-rose-950/30 text-rose-200"
+                              : log.kind === "warn"
+                                ? "border-amber-500/35 bg-amber-950/25 text-amber-200"
+                                : log.kind === "tool"
+                                  ? "border-violet-500/35 bg-violet-950/25 text-violet-200"
+                                  : log.kind === "worker"
+                                    ? "border-cyan-500/30 bg-cyan-950/20 text-cyan-200"
+                                    : "border-slate-800 bg-slate-900/60 text-slate-300";
+                        return (
+                          <div
+                            key={log.id}
+                            className={`rounded-md border px-2 py-1.5 text-[10px] ${accent}`}
+                          >
+                            <div className="flex items-center justify-between gap-2 font-mono">
+                              <span className="font-semibold">{log.title}</span>
+                              <span className="shrink-0 text-[9px] opacity-65">
+                                {log.timestamp}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 leading-snug opacity-85">
+                              {log.detail}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}
