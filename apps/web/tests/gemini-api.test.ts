@@ -5,9 +5,12 @@ import { POST as optimizeCorridorPost } from "@/app/api/gemini/optimize-corridor
 import { POST as redTeamPost } from "@/app/api/gemini/red-team/route";
 import {
   COMPLIANCE_SYSTEM_INSTRUCTION,
+  DEFAULT_HOSTED_MAX_CALLS,
+  HOSTED_QUOTA_KEY,
   SlidingWindowRateLimiter,
   __setGeminiClientFactoryForTests,
   buildSystemInstruction,
+  geminiHostedQuotaLimiter,
   geminiRateLimiter,
   parseCanvasSnapshotBase64,
   parseModelJsonSafely,
@@ -307,6 +310,7 @@ describe("Gemini API Route Handlers (No Live Network)", () => {
 
   beforeEach(() => {
     geminiRateLimiter.reset();
+    geminiHostedQuotaLimiter.reset();
     __setGeminiClientFactoryForTests(null);
     delete process.env.GEMINI_API_KEY;
     delete process.env.GEMINI_MODEL;
@@ -314,6 +318,7 @@ describe("Gemini API Route Handlers (No Live Network)", () => {
 
   afterEach(() => {
     geminiRateLimiter.reset();
+    geminiHostedQuotaLimiter.reset();
     __setGeminiClientFactoryForTests(null);
     if (originalEnvKey !== undefined) {
       process.env.GEMINI_API_KEY = originalEnvKey;
@@ -423,6 +428,63 @@ describe("Gemini API Route Handlers (No Live Network)", () => {
     expect(res.status).toBe(429);
     expect(res.headers.get("Retry-After")).toBeTruthy();
     expect((await res.json()).code).toBe("RATE_LIMITED");
+  });
+
+  it("enforces global hosted call cap (150/24h) while allowing session-only X-Gemini-Api-Key bypass", async () => {
+    process.env.GEMINI_API_KEY = "AIzaSyHostedServerKey12345";
+    for (let i = 0; i < DEFAULT_HOSTED_MAX_CALLS; i++) {
+      geminiHostedQuotaLimiter.check(HOSTED_QUOTA_KEY);
+    }
+
+    const capped = await compileConstraintsPost(
+      makeJsonRequest(
+        "http://localhost/api/gemini/compile-constraints",
+        {
+          prompt: "Maximize clearance",
+          phantomId: "phantom-sylvian",
+        },
+        { "x-forwarded-for": "203.0.113.11" },
+      ),
+    );
+    expect(capped.status).toBe(429);
+    expect(capped.headers.get("X-Hosted-Quota-Remaining")).toBe("0");
+    const cappedJson = await capped.json();
+    expect(cappedJson.code).toBe("RATE_LIMITED");
+    expect(cappedJson.error).toMatch(/Optional Gemini API Key/i);
+
+    const generateContent = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        safetyMarginMm: 2.0,
+        cannulaRadiusMm: 1.5,
+        brainShiftMeanMm: 5.0,
+        sigmaEntryMm: 1.5,
+        sigmaAngleDeg: 1.0,
+        targetCollisionProbMax: 0.01,
+        objectiveWeights: { safety: 0.6, pathLength: 0.2, clearance: 0.2 },
+        rationale: "BYOK fallback verified.",
+      }),
+    });
+    let usedKey = "";
+    __setGeminiClientFactoryForTests((key) => {
+      usedKey = key;
+      return { models: { generateContent } } as unknown as GoogleGenAI;
+    });
+
+    const byokRes = await compileConstraintsPost(
+      makeJsonRequest(
+        "http://localhost/api/gemini/compile-constraints",
+        {
+          prompt: "Maximize clearance",
+          phantomId: "phantom-sylvian",
+        },
+        {
+          "x-forwarded-for": "203.0.113.12",
+          "X-Gemini-Api-Key": "AIzaSyJudgeOwnKey987654",
+        },
+      ),
+    );
+    expect(byokRes.status).toBe(200);
+    expect(usedKey).toBe("AIzaSyJudgeOwnKey987654");
   });
 
   it("handles POST /api/gemini/compile-constraints with mocked @google/genai structured output", async () => {

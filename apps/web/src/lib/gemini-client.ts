@@ -123,17 +123,7 @@ export function handleGeminiRouteError(err: unknown): NextResponse {
 // API Key Resolution (never logged or echoed)
 // ---------------------------------------------------------------------------
 
-/**
- * Resolve Gemini API key from server environment `GEMINI_API_KEY` first,
- * falling back to per-request header `X-Gemini-Api-Key` when non-empty and valid.
- * Never logs or includes the key in any error payload.
- */
-export function resolveGeminiApiKey(request?: Request | Headers): string {
-  const envKey = process.env.GEMINI_API_KEY?.trim();
-  if (envKey && envKey.length > 0) {
-    return envKey;
-  }
-
+function extractValidHeaderApiKey(request?: Request | Headers): string | null {
   const headers =
     request instanceof Headers
       ? request
@@ -148,6 +138,30 @@ export function resolveGeminiApiKey(request?: Request | Headers): string {
     headerKey.length <= 256 &&
     /^[\x21-\x7E]+$/.test(headerKey)
   ) {
+    return headerKey;
+  }
+  return null;
+}
+
+/**
+ * Resolve Gemini API key from server environment `GEMINI_API_KEY` first,
+ * falling back to per-request header `X-Gemini-Api-Key` when non-empty and valid.
+ * If the hosted quota has been exhausted and a valid client header key is provided,
+ * the client's session-only key is used directly.
+ * Never logs or includes the key in any error payload.
+ */
+export function resolveGeminiApiKey(request?: Request | Headers): string {
+  const headerKey = extractValidHeaderApiKey(request);
+  const envKey = process.env.GEMINI_API_KEY?.trim();
+
+  if (envKey && envKey.length > 0) {
+    if (headerKey && geminiHostedQuotaLimiter.isExhausted(HOSTED_QUOTA_KEY)) {
+      return headerKey;
+    }
+    return envKey;
+  }
+
+  if (headerKey) {
     return headerKey;
   }
 
@@ -261,14 +275,56 @@ export class SlidingWindowRateLimiter {
     };
   }
 
+  public isExhausted(key: string, nowMs = Date.now()): boolean {
+    const windowStart = nowMs - this.windowMs;
+    const timestamps = this.buckets.get(key);
+    if (!timestamps) return false;
+    const activeCount = timestamps.filter((ts) => ts > windowStart).length;
+    return activeCount >= this.maxRequests;
+  }
+
+  public getLimit(): number {
+    return this.maxRequests;
+  }
+
+  public peekRemaining(key: string, nowMs = Date.now()): number {
+    const windowStart = nowMs - this.windowMs;
+    const timestamps = this.buckets.get(key);
+    if (!timestamps) return this.maxRequests;
+    const activeCount = timestamps.filter((ts) => ts > windowStart).length;
+    return Math.max(0, this.maxRequests - activeCount);
+  }
+
   public reset(): void {
     this.buckets.clear();
   }
 }
 
+export const HOSTED_QUOTA_KEY = "__hosted_global__";
+export const DEFAULT_HOSTED_MAX_CALLS = 150;
+
+function parseHostedMaxCalls(): number {
+  const raw = Number(process.env.GEMINI_HOSTED_MAX_CALLS);
+  if (Number.isFinite(raw) && raw >= 1 && raw <= 10000) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_HOSTED_MAX_CALLS;
+}
+
 export const geminiRateLimiter = new SlidingWindowRateLimiter({
-  maxRequests: process.env.VERCEL === "1" ? 20 : 30,
+  maxRequests: process.env.VERCEL === "1" ? 15 : 30,
   windowMs: 10 * 60 * 1000,
+});
+
+/**
+ * Global cap on total hosted Gemini API calls per 24h window (~30-40 full judge evaluations).
+ * Configurable via GEMINI_HOSTED_MAX_CALLS (default: 150). Visitors supplying their own
+ * session-only X-Gemini-Api-Key bypass this hosted quota cap cleanly.
+ */
+export const geminiHostedQuotaLimiter = new SlidingWindowRateLimiter({
+  maxRequests: parseHostedMaxCalls(),
+  windowMs: 24 * 60 * 60 * 1000,
+  maxTrackedKeys: 4,
 });
 
 function assertAllowedBrowserOrigin(request: Request): void {
@@ -315,6 +371,7 @@ export function extractClientIp(request: Request): string {
 export function enforceRateLimit(
   request: Request,
   limiter: SlidingWindowRateLimiter = geminiRateLimiter,
+  hostedQuotaLimiter: SlidingWindowRateLimiter = geminiHostedQuotaLimiter,
 ): RateLimitResult {
   assertAllowedBrowserOrigin(request);
   const ip = extractClientIp(request);
@@ -333,6 +390,31 @@ export function enforceRateLimit(
       },
     });
   }
+
+  // Enforce global hosted call cap only when serving via server GEMINI_API_KEY
+  // (never blocks visitors who supply their own session-only X-Gemini-Api-Key).
+  const usingClientKey = extractValidHeaderApiKey(request) !== null;
+  const hasServerKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+  if (hasServerKey && !usingClientKey) {
+    const hostedVerdict = hostedQuotaLimiter.check(HOSTED_QUOTA_KEY);
+    if (!hostedVerdict.allowed) {
+      throw new GeminiRouteError({
+        status: 429,
+        code: "RATE_LIMITED",
+        message: `Hosted hackathon demo quota reached (${hostedVerdict.limit}/${hostedVerdict.limit} calls in 24h). To keep testing immediately, paste your own Gemini API key in the "Optional Gemini API Key" field (session memory only).`,
+        details: {
+          hostedQuotaLimit: hostedVerdict.limit,
+          retryAfterSeconds: hostedVerdict.retryAfterSeconds,
+        },
+        headers: {
+          "Retry-After": String(hostedVerdict.retryAfterSeconds),
+          "X-Hosted-Quota-Limit": String(hostedVerdict.limit),
+          "X-Hosted-Quota-Remaining": "0",
+        },
+      });
+    }
+  }
+
   return verdict;
 }
 
@@ -341,6 +423,10 @@ export function rateLimitHeaders(verdict: RateLimitResult): Record<string, strin
     "X-RateLimit-Limit": String(verdict.limit),
     "X-RateLimit-Remaining": String(verdict.remaining),
     "X-RateLimit-Reset": String(Math.ceil(verdict.resetAtMs / 1000)),
+    "X-Hosted-Quota-Limit": String(geminiHostedQuotaLimiter.getLimit()),
+    "X-Hosted-Quota-Remaining": String(
+      geminiHostedQuotaLimiter.peekRemaining(HOSTED_QUOTA_KEY),
+    ),
   };
 }
 

@@ -546,9 +546,10 @@ export function LandingShowcase() {
               </div>
               <p className="mt-1 leading-relaxed">
                 Hosted <code className="text-slate-300">gemini-3.5-flash</code>{" "}
-                routes enforce same-origin checks and sliding-window IP rate
-                limits, with an optional session-only BYOK field inside the
-                Gemini tab.
+                routes enforce same-origin checks, per-IP rate limits, and a{" "}
+                <code className="text-slate-300">150-call / 24h</code> hosted
+                cap, with instant fallback to an optional session-only BYOK key
+                inside the Gemini tab.
               </p>
             </div>
           </div>
