@@ -5,4 +5,6 @@ coverage/
 .env
 .env.local
 .chronicle/.last_fail.json
+.chronicle/snapshots/
+*.tsbuildinfo
 *.log

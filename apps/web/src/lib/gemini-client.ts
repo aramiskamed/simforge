@@ -27,7 +27,7 @@ export function buildSystemInstruction(roleSupplement: string): string {
   return `${COMPLIANCE_SYSTEM_INSTRUCTION}\n\nTASK ROLE:\n${roleSupplement.trim()}`;
 }
 
-export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash";
 
 export function getGeminiModel(): string {
   const configured = process.env.GEMINI_MODEL?.trim();

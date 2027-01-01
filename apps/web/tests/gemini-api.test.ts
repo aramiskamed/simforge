@@ -258,7 +258,7 @@ describe("Gemini Schemas, Clamping & Compliance Helpers", () => {
 
   it("parses fenced JSON safely and validates base64 canvas snapshots", () => {
     const parsed = parseModelJsonSafely(
-      "```json\n{\"safetyMarginMm\": 1.5, \"cannulaRadiusMm\": 1.5, \"brainShiftMeanMm\": 5.0, \"sigmaEntryMm\": 1.5, \"sigmaAngleDeg\": 1.0, \"targetCollisionProbMax\": 0.01, \"objectiveWeights\": {\"safety\": 0.7, \"pathLength\": 0.1, \"clearance\": 0.2}, \"rationale\": \"Ok\", \"modelUsed\": \"gemini-2.5-flash\"}\n```",
+      "```json\n{\"safetyMarginMm\": 1.5, \"cannulaRadiusMm\": 1.5, \"brainShiftMeanMm\": 5.0, \"sigmaEntryMm\": 1.5, \"sigmaAngleDeg\": 1.0, \"targetCollisionProbMax\": 0.01, \"objectiveWeights\": {\"safety\": 0.7, \"pathLength\": 0.1, \"clearance\": 0.2}, \"rationale\": \"Ok\", \"modelUsed\": \"gemini-3.5-flash\"}\n```",
       CompiledConstraintsResponseSchema,
     );
     expect(parsed.safetyMarginMm).toBe(1.5);
@@ -460,7 +460,7 @@ describe("Gemini API Route Handlers (No Live Network)", () => {
     expect(data.safetyMarginMm).toBe(2.2);
     expect(data.brainShiftMeanMm).toBe(6.5);
     expect(data.objectiveWeights.safety).toBeCloseTo(0.7, 3);
-    expect(data.modelUsed).toBe("gemini-2.5-flash");
+    expect(data.modelUsed).toBe("gemini-3.5-flash");
 
     expect(generateContent).toHaveBeenCalledTimes(1);
     const callArg = generateContent.mock.calls[0]?.[0];
@@ -624,7 +624,7 @@ describe("Gemini API Route Handlers (No Live Network)", () => {
     expect(data.scenarios[0]?.stressTest?.collisionProbTotal).toBeLessThanOrEqual(1);
     expect(["PASS", "CONDITIONAL_PASS", "FAIL"]).toContain(data.overallStatus);
     expect(data.disclaimer).toMatch(/Synthetic Phantoms Only/i);
-    expect(data.modelUsed).toBe("gemini-2.5-flash");
+    expect(data.modelUsed).toBe("gemini-3.5-flash");
 
     const callArg = generateContent.mock.calls[0]?.[0];
     expect(callArg.config.responseMimeType).toBe("application/json");

@@ -126,7 +126,7 @@ SimForge is designed for public, zero-login, zero-paywall deployment on Vercel:
 1. Import this repository into Vercel and set the **Root Directory** to `apps/web` (or configure monorepo build command `npm run build --workspace=@simforge/web` from root).
 2. Add one server-side environment variable in **Project Settings → Environment Variables**:
    - `GEMINI_API_KEY` — your Google AI Studio Gemini API key.
-   - *(Optional)* `GEMINI_MODEL` — defaults to `gemini-2.5-flash`.
+   - *(Optional)* `GEMINI_MODEL` — defaults to `gemini-3.5-flash`.
 3. Deploy. No authentication, database, or external storage is required; all Gemini routes include built-in sliding-window IP rate limiting (`30 req / 10 min`) and an optional per-session `X-Gemini-Api-Key` override header.
 
 ---
