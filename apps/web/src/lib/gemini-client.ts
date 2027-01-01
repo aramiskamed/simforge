@@ -267,9 +267,37 @@ export class SlidingWindowRateLimiter {
 }
 
 export const geminiRateLimiter = new SlidingWindowRateLimiter({
-  maxRequests: 30,
+  maxRequests: process.env.VERCEL === "1" ? 20 : 30,
   windowMs: 10 * 60 * 1000,
 });
+
+function assertAllowedBrowserOrigin(request: Request): void {
+  if (process.env.VERCEL !== "1") return;
+  // Allow session-only BYOK requests without origin restriction
+  if (request.headers.get("x-gemini-api-key")?.trim()) return;
+  const origin = request.headers.get("origin")?.trim();
+  if (!origin) return;
+  const host = request.headers.get("host")?.trim();
+  try {
+    const parsedOrigin = new URL(origin);
+    const sameHost = host && parsedOrigin.host.toLowerCase() === host.toLowerCase();
+    const isVercelSimforge =
+      parsedOrigin.hostname.endsWith(".vercel.app") &&
+      parsedOrigin.hostname.startsWith("simforge");
+    const isLocal =
+      parsedOrigin.hostname === "localhost" || parsedOrigin.hostname === "127.0.0.1";
+    if (!sameHost && !isVercelSimforge && !isLocal) {
+      throw new GeminiRouteError({
+        status: 403,
+        code: "INVALID_REQUEST",
+        message:
+          "Cross-origin requests to the hosted Gemini proxy are not permitted. Launch the sandbox directly or supply your own X-Gemini-Api-Key header.",
+      });
+    }
+  } catch (err) {
+    if (err instanceof GeminiRouteError) throw err;
+  }
+}
 
 export function extractClientIp(request: Request): string {
   const xff = request.headers.get("x-forwarded-for");
@@ -288,6 +316,7 @@ export function enforceRateLimit(
   request: Request,
   limiter: SlidingWindowRateLimiter = geminiRateLimiter,
 ): RateLimitResult {
+  assertAllowedBrowserOrigin(request);
   const ip = extractClientIp(request);
   const verdict = limiter.check(ip);
   if (!verdict.allowed) {

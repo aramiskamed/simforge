@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   Activity,
   AlertTriangle,
@@ -1483,16 +1485,37 @@ export function SimForgeWorkbench() {
   const [cameraResetNonce, setCameraResetNonce] = useState(0);
   const [showLabels, setShowLabels] = useState(false);
 
+  const searchParams = useSearchParams();
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [hudExpanded, setHudExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<DrawerTab>("physics");
 
-  // Auto-collapse control drawer on mobile/tablet (< 1024px) so the 3D viewport stays unobstructed (~80%+ area)
+  // Sync optional ?tab=... deep-link from the Judge Landing Page & auto-collapse drawer on mobile (< 1024px)
   useEffect(() => {
+    const rawTab = searchParams.get("tab");
+    const validTabs: DrawerTab[] = [
+      "physics",
+      "anatomy",
+      "biomech",
+      "pathology",
+      "surgery",
+      "gemini",
+    ];
+    const requestedTab = validTabs.find((t) => t === rawTab);
+    if (requestedTab) {
+      setActiveTab(requestedTab);
+      if (requestedTab === "surgery") {
+        setShowSurgeryOverlay(true);
+      }
+      if (typeof window !== "undefined" && window.innerWidth < 1024) {
+        setDrawerOpen(true);
+      }
+      return;
+    }
     if (typeof window !== "undefined" && window.innerWidth < 1024) {
       setDrawerOpen(false);
     }
-  }, []);
+  }, [searchParams]);
   const [anatomyConfig, setAnatomyConfig] = useState<AnatomyConfig>(() => ({
     ...DEFAULT_ANATOMY_CONFIG,
     layers: { ...DEFAULT_ANATOMY_CONFIG.layers },
@@ -2766,8 +2789,12 @@ export function SimForgeWorkbench() {
       {/* TOP-LEFT FLOATING CONTROL BAR */}
       <div className="pointer-events-none absolute left-2 right-2 top-2 z-20 flex flex-col gap-1.5 lg:left-3 lg:right-auto lg:top-3 lg:max-w-[calc(100vw-440px)] lg:gap-2">
         <div className="no-scrollbar pointer-events-auto flex items-center gap-1.5 overflow-x-auto rounded-xl border border-slate-800/85 bg-slate-950/80 px-2 py-1.5 shadow-2xl backdrop-blur-md sm:flex-wrap sm:gap-2 sm:px-3 sm:py-2">
-          {/* Brand title */}
-          <div className="mr-0.5 flex shrink-0 items-center gap-1.5 border-r border-slate-800 pr-2 sm:mr-1 sm:gap-2 sm:pr-3">
+          {/* Brand title (links back to Judge Overview landing page) */}
+          <Link
+            href="/"
+            title="Back to Judge Overview"
+            className="mr-0.5 flex shrink-0 items-center gap-1.5 border-r border-slate-800 pr-2 transition hover:opacity-90 sm:mr-1 sm:gap-2 sm:pr-3"
+          >
             <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-cyan-500/15 ring-1 ring-cyan-400/40 sm:h-7 sm:w-7">
               <Cpu className="h-3.5 w-3.5 text-cyan-400 sm:h-4 sm:w-4" />
             </div>
@@ -2779,7 +2806,7 @@ export function SimForgeWorkbench() {
                 Neuro-Corridor
               </div>
             </div>
-          </div>
+          </Link>
 
           {/* Phantom Selector */}
           <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-slate-900/90 p-0.5 ring-1 ring-slate-800 sm:gap-1">
