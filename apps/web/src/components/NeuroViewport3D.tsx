@@ -1285,7 +1285,9 @@ export const NeuroViewport3D = forwardRef<
           phantom.structures.map((structure) => {
             const structProb = result?.collisionProbByStructure[structure.id] ?? 0;
             const isCloseUpPreset =
-              cameraPreset === "approach" || cameraPreset === "lesion";
+              cameraPreset === "approach" ||
+              cameraPreset === "lesion" ||
+              cameraPreset === "corridor";
             const showStructLabel =
               showLabels && (!isCloseUpPreset || structProb > 0.005);
             return (
