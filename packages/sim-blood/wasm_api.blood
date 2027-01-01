@@ -411,6 +411,74 @@ pub fn sim_blood_solve_pathology(
     1u32
 }
 
+/// Write a `SurgerySummary` into a caller-provided flat `[f64]` output slice (len >= 6):
+///   [0] overall_safety_score (0..100)
+///   [1] safety_verdict_code  (0=OPTIMAL, 1=CAUTION, 2=HIGH_RISK)
+///   [2] peak_nav_drift_mm
+///   [3] peak_retractor_pressure_mmhg
+///   [4] durotomy_transmural_delta_kpa
+///   [5] post_op_re_expansion_pct
+priv fn write_surgery_summary_out(summary: SurgerySummary, mut out_summary: [f64]) {
+    if out_summary.len() >= SURGERY_SUMMARY_METRIC_COUNT {
+        out_summary[0u64] = summary.overall_safety_score
+        out_summary[1u64] = summary.safety_verdict_code.to_f64()
+        out_summary[2u64] = summary.peak_nav_drift_mm
+        out_summary[3u64] = summary.peak_retractor_pressure_mmhg
+        out_summary[4u64] = summary.durotomy_transmural_delta_kpa
+        out_summary[5u64] = summary.post_op_re_expansion_pct
+    }
+}
+
+/// WebAssembly / C-ABI export: Stage 5 Craniotomy, Durotomy & Perioperative Cranial Dynamics Solver.
+/// Writes `6 x 12 = 72` per-phase telemetry values into `out_phases[0..72]` and `6` summary KPIs
+/// into `out_summary[0..6]`. Returns `1u32` on success.
+@export("sim_blood_solve_surgery")
+pub fn sim_blood_solve_surgery(
+    approach_code: u32,
+    pathology_code: u32,
+    progression: f64,
+    chronicity_months: f64,
+    edema_factor: f64,
+    map_mmhg: f64,
+    intra_op_csf_drainage_ml: f64,
+    retraction_intensity: f64,
+    intervention_fraction: f64,
+    head_elevation_deg: f64,
+    post_op_recovery_days: f64,
+    mut out_phases: [f64],
+    mut out_summary: [f64],
+) -> u32 {
+    let safe_approach: u32 = if approach_code <= 3u32 { approach_code } else { 0u32 }
+    let safe_pathology: u32 = if pathology_code <= 4u32 { pathology_code } else { 0u32 }
+    let clamped_p: f64 = if progression < 0.0 { 0.0 } else if progression > 1.0 { 1.0 } else { progression }
+    let clamped_chron: f64 = if chronicity_months < 1.0 { 1.0 } else if chronicity_months > 60.0 { 60.0 } else { chronicity_months }
+    let clamped_edema: f64 = if edema_factor < 0.0 { 0.0 } else if edema_factor > 1.0 { 1.0 } else { edema_factor }
+    let clamped_map: f64 = if map_mmhg < 65.0 { 65.0 } else if map_mmhg > 120.0 { 120.0 } else { map_mmhg }
+    let clamped_csf: f64 = if intra_op_csf_drainage_ml < 0.0 { 0.0 } else if intra_op_csf_drainage_ml > 45.0 { 45.0 } else { intra_op_csf_drainage_ml }
+    let clamped_retr: f64 = if retraction_intensity < 0.0 { 0.0 } else if retraction_intensity > 1.0 { 1.0 } else { retraction_intensity }
+    let clamped_interv: f64 = if intervention_fraction < 0.0 { 0.0 } else if intervention_fraction > 1.0 { 1.0 } else { intervention_fraction }
+    let clamped_elev: f64 = if head_elevation_deg < 0.0 { 0.0 } else if head_elevation_deg > 75.0 { 75.0 } else { head_elevation_deg }
+    let clamped_days: f64 = if post_op_recovery_days < 1.0 { 1.0 } else if post_op_recovery_days > 14.0 { 14.0 } else { post_op_recovery_days }
+
+    let cfg = SurgeryConfig {
+        approach_code: ApproachCode(safe_approach),
+        pathology_code: PathologyCode(safe_pathology),
+        progression: UnitInterval(clamped_p),
+        chronicity_months: ChronicityMonths(clamped_chron),
+        edema_factor: UnitInterval(clamped_edema),
+        map_mmhg: MapMmHg(clamped_map),
+        intra_op_csf_drainage_ml: CsfDrainageMl(clamped_csf),
+        retraction_intensity: UnitInterval(clamped_retr),
+        intervention_fraction: UnitInterval(clamped_interv),
+        head_elevation_deg: HeadElevationDeg(clamped_elev),
+        post_op_recovery_days: RecoveryDays(clamped_days),
+    }
+
+    let summary = solve_surgery_timeline(cfg, mut out_phases)
+    write_surgery_summary_out(summary, mut out_summary)
+    1u32
+}
+
 /// Keep-alive entry root for `blood build sim_blood.wasm_root --emit cdylib --target wasm32-unknown-unknown`.
 @export("sim_blood_wasm_root")
 pub fn wasm_root(flag: u32) -> u32 {
@@ -433,6 +501,9 @@ pub fn wasm_root(flag: u32) -> u32 {
         let path_metrics: [f64; 20] = [0.0; 20]
         let path_langfitt: [f64; 25] = [0.0; 25]
         let _ = sim_blood_solve_pathology(1u32, 0.5, 12.0, 0.5, 90.0, mut path_metrics, mut path_langfitt)
+        let surg_phases: [f64; 72] = [0.0; 72]
+        let surg_summary: [f64; 6] = [0.0; 6]
+        let _ = sim_blood_solve_surgery(0u32, 3u32, 0.6, 18.0, 0.25, 95.0, 22.0, 0.3, 1.0, 20.0, 7.0, mut surg_phases, mut surg_summary)
     }
     0x5349_4d46u32
 }

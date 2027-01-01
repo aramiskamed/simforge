@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Brain,
   Camera,
   CheckCircle2,
@@ -19,6 +20,7 @@ import {
   Link2,
   Loader2,
   Magnet,
+  Pause,
   Play,
   RotateCcw,
   Scissors,
@@ -42,11 +44,13 @@ import {
   PATHOLOGY_MAX_ICP_MMHG,
   PHANTOMS,
   RESEARCH_ATLAS_LABEL,
+  SURGICAL_APPROACH_CATALOG,
   SURGICAL_HEAD_POSITIONS,
   getPathologyCatalogEntry,
   getPhantomById,
   solveCranialBiomechanics,
   solvePathologyHomeostasis,
+  solveSurgeryTimeline,
   sphericalToEntryPoint,
   sweepSurgicalPositions,
   type CorridorRequest,
@@ -57,8 +61,11 @@ import {
   type PathologyId,
   type PerturbationParams,
   type PhantomId,
+  type SafetyVerdict,
   type SphericalEntry,
   type StructureCategory,
+  type SurgeryTimelineResult,
+  type SurgicalApproachId,
   type SurgicalHeadPositionId,
   type Vec3,
 } from "@simforge/sim-core-ts";
@@ -84,7 +91,13 @@ import {
   type SimulationMode,
 } from "@/components/NeuroViewport3D";
 
-type DrawerTab = "physics" | "anatomy" | "biomech" | "pathology" | "gemini";
+type DrawerTab =
+  | "physics"
+  | "anatomy"
+  | "biomech"
+  | "pathology"
+  | "surgery"
+  | "gemini";
 type ComparisonView = "naive" | "optimized";
 type AnatomyPresetId =
   | "translucent-full"
@@ -664,6 +677,307 @@ function LangfittCurveSvg({
   );
 }
 
+const SURGERY_APPROACH_CARD_LABELS: Record<SurgicalApproachId, string> = {
+  pterional: "Pterional",
+  supraorbital_keyhole: "Keyhole",
+  interhemispheric: "Interhemispheric",
+  suboccipital: "Suboccipital",
+};
+
+const SURGERY_PHASE_SHORT_LABELS = [
+  "Pre-Op",
+  "Cranio",
+  "Durotomy",
+  "Corridor",
+  "Interv.",
+  "Post-Op",
+] as const;
+
+const SURGERY_CHART_X_LABELS = [
+  "Pre",
+  "Cran",
+  "Duro",
+  "Corr",
+  "Intv",
+  "Post",
+] as const;
+
+function safetyVerdictTone(verdict: SafetyVerdict): {
+  pill: string;
+  text: string;
+  scoreBg: string;
+} {
+  if (verdict === "OPTIMAL") {
+    return {
+      pill: "border-emerald-500/50 bg-emerald-500/15 text-emerald-300",
+      text: "text-emerald-300",
+      scoreBg: "bg-emerald-500/20 text-emerald-200",
+    };
+  }
+  if (verdict === "CAUTION") {
+    return {
+      pill: "border-amber-500/50 bg-amber-500/15 text-amber-300",
+      text: "text-amber-300",
+      scoreBg: "bg-amber-500/20 text-amber-200",
+    };
+  }
+  return {
+    pill: "border-rose-500/50 bg-rose-500/15 text-rose-300",
+    text: "text-rose-300",
+    scoreBg: "bg-rose-500/20 text-rose-200",
+  };
+}
+
+function euclideanDist3(a: Vec3, b: Vec3): number {
+  const dx = a[0] - b[0];
+  const dy = a[1] - b[1];
+  const dz = a[2] - b[2];
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+function PerioperativeTrajectorySvg({
+  timeline,
+  activePhaseIndex,
+  onSelectPhase,
+}: {
+  timeline: SurgeryTimelineResult;
+  activePhaseIndex: number;
+  onSelectPhase: (index: number) => void;
+}) {
+  const W = 280;
+  const H = 118;
+  const padL = 24;
+  const padR = 14;
+  const padT = 12;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const phases = timeline.phases;
+  const maxIcp = Math.max(
+    35,
+    Math.ceil(Math.max(...phases.map((p) => p.icpMmHg)) / 5) * 5,
+  );
+  const maxShift = 18;
+
+  const xOf = (idx: number) => padL + (idx / 5) * plotW;
+  const yNorm = (norm01: number) =>
+    padT + plotH - clamp(norm01, 0, 1) * plotH;
+
+  const icpPoints = phases
+    .map((p, i) => `${xOf(i).toFixed(1)},${yNorm(p.icpMmHg / maxIcp).toFixed(1)}`)
+    .join(" ");
+  const shiftPoints = phases
+    .map(
+      (p, i) =>
+        `${xOf(i).toFixed(1)},${yNorm(p.brainShiftNavDriftMm / maxShift).toFixed(1)}`,
+    )
+    .join(" ");
+  const compPoints = phases
+    .map(
+      (p, i) =>
+        `${xOf(i).toFixed(1)},${yNorm(p.complianceReservePct / 100).toFixed(1)}`,
+    )
+    .join(" ");
+
+  const activeIdx = clamp(Math.round(activePhaseIndex), 0, 5);
+  const activePhase = phases[activeIdx]!;
+  const activeX = xOf(activeIdx);
+  const colW = plotW / 5;
+  const activeIcpY = yNorm(activePhase.icpMmHg / maxIcp);
+  const activeShiftY = yNorm(activePhase.brainShiftNavDriftMm / maxShift);
+  const activeCompY = yNorm(activePhase.complianceReservePct / 100);
+
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="h-auto w-full overflow-visible rounded-lg border border-slate-800/90 bg-slate-950/85"
+      role="img"
+      aria-label="6-Phase Perioperative ICP, Brain Shift, and Compliance Trajectory Chart"
+    >
+      {/* Horizontal subtle guide gridlines */}
+      {[0.25, 0.5, 0.75, 1].map((frac) => (
+        <line
+          key={frac}
+          x1={padL}
+          y1={yNorm(frac)}
+          x2={padL + plotW}
+          y2={yNorm(frac)}
+          stroke="#1e293b"
+          strokeWidth={0.75}
+        />
+      ))}
+
+      {/* Vertical active phase highlight band + guide line */}
+      <rect
+        x={Math.max(padL - 8, activeX - colW * 0.34)}
+        y={padT - 3}
+        width={colW * 0.68}
+        height={plotH + 5}
+        rx={4}
+        fill="#38bdf8"
+        fillOpacity={0.13}
+      />
+      <line
+        x1={activeX}
+        y1={padT - 3}
+        x2={activeX}
+        y2={padT + plotH}
+        stroke="#38bdf8"
+        strokeWidth={1}
+        strokeDasharray="2.5 2"
+        strokeOpacity={0.75}
+      />
+
+      {/* Axes */}
+      <line
+        x1={padL}
+        y1={padT}
+        x2={padL}
+        y2={padT + plotH}
+        stroke="#475569"
+        strokeWidth={1}
+      />
+      <line
+        x1={padL}
+        y1={padT + plotH}
+        x2={padL + plotW}
+        y2={padT + plotH}
+        stroke="#475569"
+        strokeWidth={1}
+      />
+
+      {/* Normalized Y-axis labels */}
+      {[0, 50, 100].map((pct) => (
+        <text
+          key={pct}
+          x={padL - 4}
+          y={yNorm(pct / 100) + 2.5}
+          textAnchor="end"
+          fill="#64748b"
+          fontSize={6.8}
+          fontFamily="monospace"
+        >
+          {pct}
+        </text>
+      ))}
+
+      {/* Compliance Reserve Polyline (Emerald #34d399) */}
+      <polyline
+        points={compPoints}
+        fill="none"
+        stroke="#34d399"
+        strokeWidth={1.8}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* Nav Drift / Brain Shift Polyline (Cyan #38bdf8) */}
+      <polyline
+        points={shiftPoints}
+        fill="none"
+        stroke="#38bdf8"
+        strokeWidth={1.8}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* ICP Polyline (Rose #fb7185) */}
+      <polyline
+        points={icpPoints}
+        fill="none"
+        stroke="#fb7185"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* Subtle vertex dots across all 6 phases */}
+      {phases.map((p, i) => {
+        const cx = xOf(i);
+        const isCurrent = i === activeIdx;
+        return (
+          <g
+            key={p.phaseId}
+            className="cursor-pointer"
+            onClick={() => onSelectPhase(i)}
+          >
+            {/* Invisible hit column for easy phase scrubbing */}
+            <rect
+              x={cx - colW * 0.45}
+              y={padT - 4}
+              width={colW * 0.9}
+              height={plotH + padB}
+              fill="transparent"
+            />
+            <circle
+              cx={cx}
+              cy={yNorm(p.complianceReservePct / 100)}
+              r={isCurrent ? 3.2 : 1.7}
+              fill="#34d399"
+              stroke={isCurrent ? "#020617" : "none"}
+              strokeWidth={1}
+            />
+            <circle
+              cx={cx}
+              cy={yNorm(p.brainShiftNavDriftMm / maxShift)}
+              r={isCurrent ? 3.2 : 1.7}
+              fill="#38bdf8"
+              stroke={isCurrent ? "#020617" : "none"}
+              strokeWidth={1}
+            />
+            <circle
+              cx={cx}
+              cy={yNorm(p.icpMmHg / maxIcp)}
+              r={isCurrent ? 3.5 : 1.8}
+              fill="#fb7185"
+              stroke={isCurrent ? "#020617" : "none"}
+              strokeWidth={1}
+            />
+            <text
+              x={cx}
+              y={H - 6}
+              textAnchor="middle"
+              fill={isCurrent ? "#e2e8f0" : "#64748b"}
+              fontWeight={isCurrent ? "bold" : "normal"}
+              fontSize={7.2}
+              fontFamily="monospace"
+            >
+              {SURGERY_CHART_X_LABELS[i]}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* Outer glow rings on active phase dots */}
+      <circle
+        cx={activeX}
+        cy={activeCompY}
+        r={5.8}
+        fill="#34d399"
+        fillOpacity={0.22}
+        pointerEvents="none"
+      />
+      <circle
+        cx={activeX}
+        cy={activeShiftY}
+        r={5.8}
+        fill="#38bdf8"
+        fillOpacity={0.22}
+        pointerEvents="none"
+      />
+      <circle
+        cx={activeX}
+        cy={activeIcpY}
+        r={6.2}
+        fill="#fb7185"
+        fillOpacity={0.24}
+        pointerEvents="none"
+      />
+    </svg>
+  );
+}
+
 interface CorridorSnapshot {
   spherical: SphericalEntry;
   entryPoint: Vec3;
@@ -1196,6 +1510,20 @@ export function SimForgeWorkbench() {
   const [pathologyEdemaFactor, setPathologyEdemaFactor] = useState(0.45);
   const [pathologyMapMmHg, setPathologyMapMmHg] = useState(90);
 
+  // Stage 5: Craniotomy, Durotomy & Pre-/Intra-/Post-Operative Timeline state
+  const [surgeryApproachId, setSurgeryApproachId] =
+    useState<SurgicalApproachId>("pterional");
+  const [surgeryPhaseIndex, setSurgeryPhaseIndex] = useState<number>(3);
+  const [intraOpCsfDrainageMl, setIntraOpCsfDrainageMl] = useState<number>(22);
+  const [retractionIntensity, setRetractionIntensity] = useState<number>(0.35);
+  const [interventionFraction, setInterventionFraction] =
+    useState<number>(0.95);
+  const [headElevationDeg, setHeadElevationDeg] = useState<number>(20);
+  const [postOpRecoveryDays, setPostOpRecoveryDays] = useState<number>(7);
+  const [showSurgeryOverlay, setShowSurgeryOverlay] = useState<boolean>(false);
+  const [isSurgeryAutoPlaying, setIsSurgeryAutoPlaying] =
+    useState<boolean>(false);
+
   const [result, setResult] = useState<MonteCarloResult | null>(null);
   const [workerRoundTripMs, setWorkerRoundTripMs] = useState<number>(0);
   const [isSimulating, setIsSimulating] = useState(false);
@@ -1340,6 +1668,49 @@ export function SimForgeWorkbench() {
     [pathologyResult],
   );
 
+  const surgeryTimeline = useMemo(
+    () =>
+      solveSurgeryTimeline({
+        approachId: surgeryApproachId,
+        pathologyId,
+        progression: pathologyProgression,
+        chronicityMonths: pathologyChronicityMonths,
+        edemaFactor: pathologyEdemaFactor,
+        meanArterialPressureMmHg: pathologyMapMmHg,
+        intraOpCsfDrainageMl,
+        retractionIntensity,
+        interventionFraction,
+        headElevationDeg,
+        postOpRecoveryDays,
+      }),
+    [
+      headElevationDeg,
+      interventionFraction,
+      intraOpCsfDrainageMl,
+      pathologyChronicityMonths,
+      pathologyEdemaFactor,
+      pathologyId,
+      pathologyMapMmHg,
+      pathologyProgression,
+      postOpRecoveryDays,
+      retractionIntensity,
+      surgeryApproachId,
+    ],
+  );
+
+  const activeSurgeryPhase =
+    surgeryTimeline.phases[clamp(Math.round(surgeryPhaseIndex), 0, 5)] ??
+    surgeryTimeline.phases[0];
+
+  // Auto-play 6-phase perioperative timeline every 1.8s when enabled
+  useEffect(() => {
+    if (!isSurgeryAutoPlaying) return;
+    const timer = window.setInterval(() => {
+      setSurgeryPhaseIndex((prev) => (prev + 1) % 6);
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [isSurgeryAutoPlaying]);
+
   const effectiveBrainShiftVector: Vec3 = coupleBiomechToCorridor
     ? biomechResult.gravityVector
     : params.brainShiftVector;
@@ -1463,6 +1834,9 @@ export function SimForgeWorkbench() {
     if (tab === "biomech" && !shiftVectorsUserTouchedRef.current) {
       setShowShiftVectors(true);
     }
+    if (tab === "surgery") {
+      setShowSurgeryOverlay(true);
+    }
   }, []);
 
   const handleTogglePhysicsBit = useCallback((bit: number) => {
@@ -1533,6 +1907,91 @@ export function SimForgeWorkbench() {
     setCameraPreset("lesion");
     setCameraResetNonce((n) => n + 1);
   }, [pathologyId]);
+
+  const handleFrameApproach = useCallback(() => {
+    setShowSurgeryOverlay(true);
+    setActiveAnatomyPreset(null);
+    setAnatomyConfig((prev) => ({
+      ...prev,
+      showMniAtlas: true,
+      cortexOpacity: prev.cortexOpacity > 0.42 ? 0.32 : prev.cortexOpacity,
+      layers: {
+        ...prev.layers,
+        ventricles: true,
+        arteries: true,
+        duraFalxTentorium: true,
+        skullInner: true,
+      },
+    }));
+    setCameraPreset("approach");
+    setCameraResetNonce((n) => n + 1);
+  }, []);
+
+  const handleSelectSurgeryApproach = useCallback(
+    (nextApproach: SurgicalApproachId) => {
+      setSurgeryApproachId(nextApproach);
+      setShowSurgeryOverlay(true);
+      if (cameraPreset === "approach") {
+        setCameraResetNonce((n) => n + 1);
+      }
+    },
+    [cameraPreset],
+  );
+
+  const handleDownloadPerioperativeCertificate = useCallback(() => {
+    const certPayload = {
+      certificateId: `SIMFORGE-PERIOP-${surgeryTimeline.params.pathologyId.toUpperCase()}-${surgeryTimeline.params.approachId.toUpperCase()}-${Date.now()}`,
+      generatedAtIso: new Date().toISOString(),
+      disclaimer: COMPLIANCE_DISCLAIMER,
+      atlasLabel: RESEARCH_ATLAS_LABEL,
+      pathology: {
+        id: surgeryTimeline.params.pathologyId,
+        code: surgeryTimeline.params.pathologyCode,
+        baselineHomeostasisState:
+          surgeryTimeline.baselinePathology.homeostasisState,
+        baselineIcpMmHg: surgeryTimeline.baselinePathology.equilibriumIcpMmHg,
+        baselineLesionVolumeMl:
+          surgeryTimeline.baselinePathology.lesionVolumeMl,
+      },
+      approach: {
+        id: surgeryTimeline.approach.id,
+        name: surgeryTimeline.approach.name,
+        shortName: surgeryTimeline.approach.shortName,
+        flapCenterSim3d: surgeryTimeline.approach.flapCenterSim3d,
+        flapNormal: surgeryTimeline.approach.flapNormal,
+        flapRadiusMm: surgeryTimeline.approach.flapRadiusMm,
+        flapAreaCm2: surgeryTimeline.approach.flapAreaCm2,
+        workingDepthMm: surgeryTimeline.approach.workingDepthMm,
+        recommendedForActivePathology:
+          surgeryTimeline.approach.recommendedForActivePathology,
+      },
+      corridorTargetSim3d: surgeryTimeline.corridorTargetSim3d,
+      parameters: surgeryTimeline.params,
+      safetyVerdict: surgeryTimeline.safetyVerdict,
+      overallSafetyScore: surgeryTimeline.overallSafetyScore,
+      summary: {
+        peakNavDriftMm: surgeryTimeline.peakNavDriftMm,
+        peakRetractorPressureMmHg: surgeryTimeline.peakRetractorPressureMmHg,
+        durotomyTransmuralDeltaKpa: surgeryTimeline.durotomyTransmuralDeltaKpa,
+        postOpReExpansionPct: surgeryTimeline.postOpReExpansionPct,
+        postOpIcpReductionMmHg: surgeryTimeline.postOpIcpReductionMmHg,
+      },
+      alerts: surgeryTimeline.alerts,
+      phases: surgeryTimeline.phases,
+    };
+
+    const blob = new Blob([JSON.stringify(certPayload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `simforge-perioperative-certificate-${surgeryTimeline.params.pathologyId}-${surgeryTimeline.params.approachId}-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [surgeryTimeline]);
 
   const handleSelectPathology = useCallback(
     (nextId: PathologyId) => {
@@ -2286,6 +2745,10 @@ export function SimForgeWorkbench() {
           pathologyResult={pathologyResult}
           pathologyProgression={pathologyProgression}
           pathologyEdema={pathologyEdemaFactor}
+          surgeryTimeline={surgeryTimeline}
+          surgeryPhaseIndex={surgeryPhaseIndex}
+          showSurgeryOverlay={showSurgeryOverlay}
+          surgeryInterventionFraction={interventionFraction}
         />
       </div>
 
@@ -2377,6 +2840,9 @@ export function SimForgeWorkbench() {
                 ...(pathologyId !== "none"
                   ? ([["lesion", "Lesion"]] as const)
                   : []),
+                ...(showSurgeryOverlay || activeTab === "surgery"
+                  ? ([["approach", "Approach"]] as const)
+                  : []),
               ] as ReadonlyArray<readonly [CameraPreset, string]>
             ).map(([presetId, label]) => (
               <button
@@ -2385,7 +2851,9 @@ export function SimForgeWorkbench() {
                 onClick={() =>
                   presetId === "lesion"
                     ? handleFrameLesion()
-                    : handleSelectCameraPreset(presetId)
+                    : presetId === "approach"
+                      ? handleFrameApproach()
+                      : handleSelectCameraPreset(presetId)
                 }
                 className={`rounded px-2 py-0.5 text-[11px] font-medium transition ${
                   cameraPreset === presetId
@@ -2592,67 +3060,79 @@ export function SimForgeWorkbench() {
         </button>
 
         {drawerOpen && (
-          <aside className="pointer-events-auto flex max-h-full w-[392px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
-            {/* Drawer Tab Header (5 crisp single-row icon+label tabs) */}
-            <div className="grid grid-cols-5 gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
+          <aside className="pointer-events-auto flex max-h-full w-[404px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
+            {/* Drawer Tab Header (6 crisp single-row stacked icon+label tabs) */}
+            <div className="grid grid-cols-6 gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
               <button
                 type="button"
                 onClick={() => handleSelectTab("physics")}
-                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[9.5px] font-medium leading-none tracking-tight whitespace-nowrap transition ${
                   activeTab === "physics"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <SlidersHorizontal className="h-3 w-3 shrink-0 text-cyan-400" />
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
                 <span>Physics</span>
               </button>
               <button
                 type="button"
                 onClick={() => handleSelectTab("anatomy")}
-                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[9.5px] font-medium leading-none tracking-tight whitespace-nowrap transition ${
                   activeTab === "anatomy"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Layers className="h-3 w-3 shrink-0 text-rose-400" />
+                <Layers className="h-3.5 w-3.5 shrink-0 text-rose-400" />
                 <span>Anatomy</span>
               </button>
               <button
                 type="button"
                 onClick={() => handleSelectTab("biomech")}
-                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[9.5px] font-medium leading-none tracking-tight whitespace-nowrap transition ${
                   activeTab === "biomech"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Activity className="h-3 w-3 shrink-0 text-amber-400" />
+                <Activity className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                 <span>Biomech</span>
               </button>
               <button
                 type="button"
                 onClick={() => handleSelectTab("pathology")}
-                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[9.5px] font-medium leading-none tracking-tight whitespace-nowrap transition ${
                   activeTab === "pathology"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Brain className="h-3 w-3 shrink-0 text-fuchsia-400" />
+                <Brain className="h-3.5 w-3.5 shrink-0 text-fuchsia-400" />
                 <span>Pathology</span>
               </button>
               <button
                 type="button"
+                onClick={() => handleSelectTab("surgery")}
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[9.5px] font-medium leading-none tracking-tight whitespace-nowrap transition ${
+                  activeTab === "surgery"
+                    ? "bg-slate-800 text-white shadow"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Scissors className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span>Surgery</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => handleSelectTab("gemini")}
-                className={`flex items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[11px] font-medium tracking-tight whitespace-nowrap transition ${
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 py-1.5 text-[9.5px] font-medium leading-none tracking-tight whitespace-nowrap transition ${
                   activeTab === "gemini"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-400" />
                 <span>Gemini</span>
               </button>
             </div>
@@ -4195,6 +4675,486 @@ export function SimForgeWorkbench() {
                       </div>
                     );
                   })()}
+                </>
+              ) : activeTab === "surgery" ? (
+                <>
+                  {/* 1. 4 Craniotomy Approach Selector Cards + Frame Approach & 3D Overlay Toggle */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        <Scissors className="h-3 w-3 text-emerald-400" />
+                        Craniotomy Approach
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={handleFrameApproach}
+                          className="flex items-center gap-1 rounded-md border border-cyan-400/50 bg-cyan-500/15 px-2 py-0.5 text-[9.5px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
+                        >
+                          <Crosshair className="h-3 w-3" />
+                          Frame Approach
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowSurgeryOverlay((v) => !v)}
+                          className={`rounded-md border px-1.5 py-0.5 font-mono text-[9px] font-semibold transition ${
+                            showSurgeryOverlay
+                              ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
+                              : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          3D {showSurgeryOverlay ? "ON" : "OFF"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {SURGICAL_APPROACH_CATALOG.map((entry) => {
+                        const isActive = surgeryApproachId === entry.id;
+                        const depthMm = euclideanDist3(
+                          entry.flapCenterSim3d,
+                          surgeryTimeline.corridorTargetSim3d,
+                        );
+                        const isRecommended =
+                          pathologyId === "none"
+                            ? entry.id === "pterional"
+                            : entry.recommendedForPathologies.includes(
+                                pathologyId,
+                              );
+                        return (
+                          <button
+                            key={entry.id}
+                            type="button"
+                            onClick={() =>
+                              handleSelectSurgeryApproach(entry.id)
+                            }
+                            className={`rounded-lg border px-2 py-1.5 text-left transition ${
+                              isActive
+                                ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-50 shadow"
+                                : "border-slate-800/90 bg-slate-900/65 text-slate-200 hover:border-slate-700 hover:bg-slate-900"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="truncate text-[10.5px] font-semibold leading-tight">
+                                {SURGERY_APPROACH_CARD_LABELS[entry.id]}
+                              </span>
+                              {isRecommended && (
+                                <span className="shrink-0 rounded bg-emerald-500/25 px-1 py-0.5 font-mono text-[8px] font-bold tracking-wider text-emerald-300 ring-1 ring-emerald-400/40">
+                                  REC
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 flex items-center justify-between font-mono text-[9px] text-slate-400">
+                              <span>{entry.flapAreaCm2.toFixed(1)} cm²</span>
+                              <span className="text-cyan-300/90">
+                                Depth {depthMm.toFixed(0)} mm
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 2. Interactive 6-Phase Perioperative Timeline Stepper */}
+                  <div className="space-y-2 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Perioperative Timeline ({surgeryPhaseIndex + 1}/6)
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsSurgeryAutoPlaying(false);
+                            setSurgeryPhaseIndex((p) => (p + 5) % 6);
+                          }}
+                          title="Previous Phase"
+                          className="flex h-6 w-6 items-center justify-center rounded border border-slate-700/80 bg-slate-900 text-slate-300 transition hover:border-slate-600 hover:text-white"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsSurgeryAutoPlaying((a) => !a)}
+                          className={`flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[9.5px] font-semibold transition ${
+                            isSurgeryAutoPlaying
+                              ? "border-amber-400/55 bg-amber-500/20 text-amber-200"
+                              : "border-cyan-500/45 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
+                          }`}
+                        >
+                          {isSurgeryAutoPlaying ? (
+                            <>
+                              <Pause className="h-2.5 w-2.5" />
+                              Pause
+                            </>
+                          ) : (
+                            <>
+                              <Play className="h-2.5 w-2.5 fill-current" />
+                              Auto-Play
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsSurgeryAutoPlaying(false);
+                            setSurgeryPhaseIndex((p) => (p + 1) % 6);
+                          }}
+                          title="Next Phase"
+                          className="flex h-6 w-6 items-center justify-center rounded border border-slate-700/80 bg-slate-900 text-slate-300 transition hover:border-slate-600 hover:text-white"
+                        >
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-6 gap-1">
+                      {SURGERY_PHASE_SHORT_LABELS.map((label, idx) => {
+                        const isActive = surgeryPhaseIndex === idx;
+                        const isPast = idx < surgeryPhaseIndex;
+                        return (
+                          <button
+                            key={label}
+                            type="button"
+                            onClick={() => {
+                              setIsSurgeryAutoPlaying(false);
+                              setSurgeryPhaseIndex(idx);
+                            }}
+                            className={`rounded-md border px-0.5 py-1.5 text-center font-mono text-[9px] font-semibold transition ${
+                              isActive
+                                ? "border-cyan-400/70 bg-cyan-500/25 text-white shadow"
+                                : isPast
+                                  ? "border-emerald-500/30 bg-emerald-950/30 text-emerald-300 hover:border-emerald-400/50"
+                                  : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                            }`}
+                          >
+                            <div className="text-[8px] opacity-70">{idx + 1}</div>
+                            <div className="truncate">{label}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="rounded-md border border-slate-800/85 bg-slate-900/55 px-2.5 py-1.5 text-[10px] font-medium text-cyan-200">
+                      {activeSurgeryPhase.phaseLabel}
+                    </div>
+                  </div>
+
+                  {/* 3. Live Active Phase Readout & Safety Verdict */}
+                  {(() => {
+                    const vTone = safetyVerdictTone(
+                      surgeryTimeline.safetyVerdict,
+                    );
+                    return (
+                      <div className="space-y-2 border-t border-slate-800/80 pt-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                            Phase Telemetry &amp; Verdict
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold ${vTone.scoreBg}`}
+                            >
+                              {surgeryTimeline.overallSafetyScore.toFixed(0)}/100
+                            </span>
+                            <span
+                              className={`rounded border px-2 py-0.5 font-mono text-[9.5px] font-bold tracking-wider ${vTone.pill}`}
+                            >
+                              {surgeryTimeline.safetyVerdict}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Primary 4-KPI Grid */}
+                        <div className="grid grid-cols-4 gap-1 font-mono text-[10px]">
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              ICP
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[11px] font-bold ${
+                                activeSurgeryPhase.icpMmHg > 22
+                                  ? "text-rose-300"
+                                  : activeSurgeryPhase.icpMmHg > 16
+                                    ? "text-amber-300"
+                                    : "text-emerald-300"
+                              }`}
+                            >
+                              {activeSurgeryPhase.icpMmHg.toFixed(1)}
+                            </div>
+                            <div className="text-[8px] text-slate-500">mmHg</div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              CPP
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[11px] font-bold ${
+                                activeSurgeryPhase.cppMmHg >= 65
+                                  ? "text-emerald-300"
+                                  : activeSurgeryPhase.cppMmHg >= 50
+                                    ? "text-amber-300"
+                                    : "text-rose-300"
+                              }`}
+                            >
+                              {activeSurgeryPhase.cppMmHg.toFixed(0)}
+                            </div>
+                            <div className="text-[8px] text-slate-500">mmHg</div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              Nav Drift
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[11px] font-bold ${
+                                activeSurgeryPhase.brainShiftNavDriftMm > 6
+                                  ? "text-rose-300"
+                                  : activeSurgeryPhase.brainShiftNavDriftMm > 3
+                                    ? "text-amber-300"
+                                    : "text-cyan-300"
+                              }`}
+                            >
+                              {activeSurgeryPhase.brainShiftNavDriftMm.toFixed(
+                                1,
+                              )}
+                            </div>
+                            <div className="text-[8px] text-slate-500">mm</div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-1.5 text-center">
+                            <div className="text-[8px] uppercase text-slate-400">
+                              Retractor
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[11px] font-bold ${
+                                activeSurgeryPhase.retractorPressureMmHg > 25
+                                  ? "text-rose-300"
+                                  : activeSurgeryPhase.retractorPressureMmHg > 18
+                                    ? "text-amber-300"
+                                    : "text-emerald-300"
+                              }`}
+                            >
+                              {activeSurgeryPhase.retractorPressureMmHg.toFixed(
+                                1,
+                              )}
+                            </div>
+                            <div className="text-[8px] text-slate-500">mmHg</div>
+                          </div>
+                        </div>
+
+                        {/* Secondary 4-KPI Row: Aneurysm Stress / Decompression / Pneumocephalus / CVR */}
+                        <div className="grid grid-cols-4 gap-1 font-mono text-[9.5px]">
+                          <div className="rounded-md border border-slate-800/75 bg-slate-950/65 p-1.5 text-center">
+                            <div className="text-[7.5px] uppercase text-slate-400">
+                              Aneur. σ
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[10.5px] font-semibold ${
+                                activeSurgeryPhase.aneurysmWallStressKpa > 250
+                                  ? "text-rose-300"
+                                  : activeSurgeryPhase.aneurysmWallStressKpa > 0
+                                    ? "text-amber-300"
+                                    : "text-slate-400"
+                              }`}
+                            >
+                              {activeSurgeryPhase.aneurysmWallStressKpa.toFixed(
+                                0,
+                              )}
+                            </div>
+                            <div className="text-[7.5px] text-slate-500">
+                              kPa
+                            </div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/75 bg-slate-950/65 p-1.5 text-center">
+                            <div className="text-[7.5px] uppercase text-slate-400">
+                              Decomp
+                            </div>
+                            <div className="mt-0.5 text-[10.5px] font-semibold text-emerald-300">
+                              {activeSurgeryPhase.opticVascularDecompressionPct.toFixed(
+                                0,
+                              )}
+                              %
+                            </div>
+                            <div className="text-[7.5px] text-slate-500">
+                              Relief
+                            </div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/75 bg-slate-950/65 p-1.5 text-center">
+                            <div className="text-[7.5px] uppercase text-slate-400">
+                              Pneumo
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[10.5px] font-semibold ${
+                                activeSurgeryPhase.pneumocephalusMl > 15
+                                  ? "text-amber-300"
+                                  : "text-sky-300"
+                              }`}
+                            >
+                              {activeSurgeryPhase.pneumocephalusMl.toFixed(1)}
+                            </div>
+                            <div className="text-[7.5px] text-slate-500">mL</div>
+                          </div>
+                          <div className="rounded-md border border-slate-800/75 bg-slate-950/65 p-1.5 text-center">
+                            <div className="text-[7.5px] uppercase text-slate-400">
+                              CVR
+                            </div>
+                            <div
+                              className={`mt-0.5 text-[10.5px] font-semibold ${
+                                activeSurgeryPhase.cerebrovascularReservePct >=
+                                50
+                                  ? "text-cyan-300"
+                                  : activeSurgeryPhase.cerebrovascularReservePct >=
+                                      30
+                                    ? "text-amber-300"
+                                    : "text-rose-300"
+                              }`}
+                            >
+                              {activeSurgeryPhase.cerebrovascularReservePct.toFixed(
+                                0,
+                              )}
+                              %
+                            </div>
+                            <div className="text-[7.5px] text-slate-500">
+                              Vasc
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* 4. Inline SVG 6-Phase Perioperative Trajectory Chart */}
+                  <div className="space-y-1.5 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span>6-Phase Perioperative Trajectory</span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        Click phase
+                      </span>
+                    </div>
+                    <PerioperativeTrajectorySvg
+                      timeline={surgeryTimeline}
+                      activePhaseIndex={surgeryPhaseIndex}
+                      onSelectPhase={(idx) => {
+                        setIsSurgeryAutoPlaying(false);
+                        setSurgeryPhaseIndex(idx);
+                      }}
+                    />
+                    <div className="flex items-center justify-between px-0.5 font-mono text-[9px]">
+                      <span className="flex items-center gap-1 text-rose-300">
+                        <span className="h-1.5 w-3 rounded-full bg-rose-400" />
+                        ICP {activeSurgeryPhase.icpMmHg.toFixed(1)}
+                      </span>
+                      <span className="flex items-center gap-1 text-cyan-300">
+                        <span className="h-1.5 w-3 rounded-full bg-sky-400" />
+                        Shift {activeSurgeryPhase.brainShiftNavDriftMm.toFixed(1)}mm
+                      </span>
+                      <span className="flex items-center gap-1 text-emerald-300">
+                        <span className="h-1.5 w-3 rounded-full bg-emerald-400" />
+                        Comp {activeSurgeryPhase.complianceReservePct.toFixed(0)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 5. Intra-Op & Post-Op Control Sliders */}
+                  <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Intra-Op &amp; Post-Op Controls
+                    </div>
+                    <SliderRow
+                      id="slider-surgery-csf-drain"
+                      label="Intra-Op CSF Drainage"
+                      value={intraOpCsfDrainageMl}
+                      min={0}
+                      max={45}
+                      step={1}
+                      unit=" mL"
+                      onChange={setIntraOpCsfDrainageMl}
+                    />
+                    <SliderRow
+                      id="slider-surgery-retraction"
+                      label="Retraction Force"
+                      value={Math.round(retractionIntensity * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      onChange={(pct) => setRetractionIntensity(pct / 100)}
+                    />
+                    <SliderRow
+                      id="slider-surgery-intervention"
+                      label="Resection / Clip / Bypass"
+                      value={Math.round(interventionFraction * 100)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      onChange={(pct) => setInterventionFraction(pct / 100)}
+                    />
+                    <SliderRow
+                      id="slider-surgery-elevation"
+                      label="Head Elevation"
+                      value={headElevationDeg}
+                      min={0}
+                      max={75}
+                      step={1}
+                      unit="°"
+                      onChange={setHeadElevationDeg}
+                    />
+                    <SliderRow
+                      id="slider-surgery-recovery-days"
+                      label="Post-Op Recovery"
+                      value={postOpRecoveryDays}
+                      min={1}
+                      max={14}
+                      step={1}
+                      unit=" d"
+                      onChange={setPostOpRecoveryDays}
+                    />
+                  </div>
+
+                  {/* 6. Clinical-Engineering Alerts Box + 1-Click JSON Certificate Download */}
+                  <div className="space-y-2 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <AlertTriangle className="h-3 w-3 text-amber-400" />
+                        Clinical-Engineering Alerts
+                      </span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        {surgeryTimeline.alerts.length} active
+                      </span>
+                    </div>
+
+                    {surgeryTimeline.alerts.length === 0 ? (
+                      <div className="flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-2.5 py-2 text-[10px] text-emerald-200">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <span>
+                          All perioperative biomechanical, vascular &amp; ICP
+                          thresholds within nominal bounds.
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {surgeryTimeline.alerts.map((alertText, idx) => (
+                          <div
+                            key={idx}
+                            className="flex items-start gap-1.5 rounded-lg border border-amber-500/35 bg-amber-950/25 px-2.5 py-1.5 text-[10px] leading-snug text-amber-100"
+                          >
+                            <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+                            <span>{alertText}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadPerioperativeCertificate}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-2 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
+                    >
+                      <Download className="h-3.5 w-3.5 text-emerald-300" />
+                      Export Perioperative Certificate (JSON)
+                    </button>
+                  </div>
                 </>
               ) : (
                 <>

@@ -6,3 +6,4 @@ export * from "./generated/mni152-chains";
 export * from "./sdf-grid";
 export * from "./biomechanics";
 export * from "./pathology";
+export * from "./surgery";

@@ -14,6 +14,8 @@ export interface PathologyMesh3DProps {
   edemaFactor: number;
   clippingPlanes?: THREE.Plane[];
   showLabels?: boolean;
+  interventionFraction?: number;
+  isClipped?: boolean;
 }
 
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
@@ -59,19 +61,25 @@ function TuberculumMeningiomaMesh({
   edemaFactor,
   clippingPlanes,
   showLabels,
+  interventionFraction = 0,
 }: {
   result: PathologyResult;
   edemaFactor: number;
   clippingPlanes?: THREE.Plane[];
   showLabels: boolean;
+  interventionFraction?: number;
 }) {
   const anchor = result.anchorSim3dMm; // [0.0, -16.5, 11.5]
-  const r = Math.max(2.6, result.lesionRadiusMm);
+  const resectFrac = clamp(interventionFraction, 0, 1);
+  const resectScale = Math.cbrt(Math.max(0.06, 1.0 - resectFrac * 0.92));
+  const r = Math.max(0.9, Math.max(2.6, result.lesionRadiusMm) * resectScale);
   const totalVolRadius = volumeMlToRadiusMm(
     result.lesionVolumeMl + result.edemaVolumeMl,
   );
   const edemaRadius =
-    result.edemaVolumeMl > 0.05 ? Math.max(r * 1.15, totalVolRadius) : 0;
+    result.edemaVolumeMl > 0.05
+      ? Math.max(r * 1.15, totalVolRadius * (0.42 + 0.58 * resectScale))
+      : 0;
 
   const { tumorMat, duralTailMat, edemaMat, arrowMat } = useMemo(() => {
     return {
@@ -121,8 +129,12 @@ function TuberculumMeningiomaMesh({
   }, []);
 
   useEffect(() => {
-    edemaMat.opacity = clamp(0.14 * (0.3 + edemaFactor), 0.03, 0.28);
-  }, [edemaFactor, edemaMat]);
+    edemaMat.opacity = clamp(
+      0.14 * (0.3 + edemaFactor) * (1 - resectFrac * 0.68),
+      0.015,
+      0.28,
+    );
+  }, [edemaFactor, edemaMat, resectFrac]);
 
   useEffect(() => {
     applyClippingPlanes(
@@ -228,8 +240,8 @@ function TuberculumMeningiomaMesh({
         </mesh>
       )}
 
-      {/* Upward amber elevation arrows toward optic chiasm when elevation > 1.5 mm */}
-      {result.opticChiasmElevationMm > 1.5 && (
+      {/* Upward amber elevation arrows toward optic chiasm when elevation > 1.5 mm and not decompressed */}
+      {result.opticChiasmElevationMm > 1.5 && resectFrac < 0.5 && (
         <group name="chiasm-elevation-indicators">
           {chiasmArrows.map((arr, idx) => (
             <group key={idx}>
@@ -276,21 +288,31 @@ function IntraventricularTumorMesh({
   edemaFactor,
   clippingPlanes,
   showLabels,
+  interventionFraction = 0,
 }: {
   result: PathologyResult;
   edemaFactor: number;
   clippingPlanes?: THREE.Plane[];
   showLabels: boolean;
+  interventionFraction?: number;
 }) {
   const anchor = result.anchorSim3dMm; // [2.5, 9.5, -1.5]
-  const r = Math.max(2.4, result.lesionRadiusMm);
+  const resectFrac = clamp(interventionFraction, 0, 1);
+  const resectScale = Math.cbrt(Math.max(0.06, 1.0 - resectFrac * 0.92));
+  const r = Math.max(0.85, Math.max(2.4, result.lesionRadiusMm) * resectScale);
   const totalEdemaR = volumeMlToRadiusMm(
     result.lesionVolumeMl + result.edemaVolumeMl,
   );
   const edemaRadius =
-    result.edemaVolumeMl > 0.05 ? Math.max(r * 1.18, totalEdemaR) : 0;
+    result.edemaVolumeMl > 0.05
+      ? Math.max(r * 1.18, totalEdemaR * (0.42 + 0.58 * resectScale))
+      : 0;
 
-  const obstructionFrac = clamp(result.monroObstructionPct / 100, 0, 1);
+  const obstructionFrac = clamp(
+    (result.monroObstructionPct / 100) * (1 - resectFrac * 0.85),
+    0,
+    1,
+  );
 
   const { tumorMat, edemaMat, monroRingMat } = useMemo(() => {
     return {
@@ -328,8 +350,12 @@ function IntraventricularTumorMesh({
   }, []);
 
   useEffect(() => {
-    edemaMat.opacity = clamp(0.15 * (0.35 + 0.85 * edemaFactor), 0.04, 0.24);
-  }, [edemaFactor, edemaMat]);
+    edemaMat.opacity = clamp(
+      0.15 * (0.35 + 0.85 * edemaFactor) * (1 - resectFrac * 0.68),
+      0.015,
+      0.24,
+    );
+  }, [edemaFactor, edemaMat, resectFrac]);
 
   useEffect(() => {
     monroRingMat.emissiveIntensity = 0.2 + 1.35 * obstructionFrac;
@@ -426,11 +452,13 @@ function AcomaAneurysmMesh({
   edemaFactor,
   clippingPlanes,
   showLabels,
+  isClipped = false,
 }: {
   result: PathologyResult;
   edemaFactor: number;
   clippingPlanes?: THREE.Plane[];
   showLabels: boolean;
+  isClipped?: boolean;
 }) {
   const domePulseRef = useRef<THREE.Group | null>(null);
   const acomaBase: Vec3 = [0, -10, 14.5];
@@ -512,8 +540,26 @@ function AcomaAneurysmMesh({
     };
   }, []);
 
-  // Wall-stress emissive shift: <150 kPa crimson -> 150-300 orange-red -> >300 incandescent rose-amber
+  // Wall-stress emissive shift (or subdued dark-slate/rose obliteration state when clipped)
   useEffect(() => {
+    if (isClipped) {
+      domeMat.color.set("#475569");
+      domeMat.emissive.set("#4c1d2e");
+      domeMat.emissiveIntensity = 0.14;
+      domeMat.roughness = 0.44;
+      domeMat.clearcoat = 0.24;
+      neckMat.color.set("#64748b");
+      neckMat.emissive.set("#334155");
+      neckMat.emissiveIntensity = 0.12;
+      return;
+    }
+
+    domeMat.roughness = 0.16;
+    domeMat.clearcoat = 0.9;
+    neckMat.color.set("#fb7185");
+    neckMat.emissive.set("#6b0f26");
+    neckMat.emissiveIntensity = 0.28;
+
     if (stressKpa < 150) {
       const t = clamp(stressKpa / 150, 0, 1);
       domeMat.color.set("#f43f5e");
@@ -530,7 +576,7 @@ function AcomaAneurysmMesh({
       domeMat.emissive.set("#f97316").lerp(new THREE.Color("#f59e0b"), t);
       domeMat.emissiveIntensity = 0.92 + 0.48 * t;
     }
-  }, [domeMat, stressKpa]);
+  }, [domeMat, isClipped, neckMat, stressKpa]);
 
   useEffect(() => {
     edemaMat.opacity = clamp(0.11 * (0.25 + edemaFactor), 0.02, 0.2);
@@ -600,9 +646,13 @@ function AcomaAneurysmMesh({
     };
   }, [domeMat, edemaMat, neckMat, perforatorMat]);
 
-  // Subtle ~1.1 Hz cardiac systolic pulsation scaled by wall stress
+  // Subtle ~1.1 Hz cardiac systolic pulsation scaled by wall stress (stops once clipped)
   useFrame((state) => {
     if (!domePulseRef.current) return;
+    if (isClipped) {
+      domePulseRef.current.scale.set(0.92, 0.92, 0.92);
+      return;
+    }
     const t = state.clock.elapsedTime;
     const wave = Math.sin(t * Math.PI * 2 * 1.1);
     const systole = Math.pow(Math.max(0, wave), 3);
@@ -677,8 +727,8 @@ function AcomaAneurysmMesh({
           style={{ pointerEvents: "none" }}
         >
           <div className="whitespace-nowrap rounded border border-rose-400/60 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-rose-200 shadow-lg">
-            AComA Aneurysm · Ø {result.aneurysmDomeDiameterMm.toFixed(1)}mm · σ{" "}
-            {stressKpa.toFixed(0)} kPa
+            AComA Aneurysm · Ø {result.aneurysmDomeDiameterMm.toFixed(1)}mm ·{" "}
+            {isClipped ? "CLIPPED" : `σ ${stressKpa.toFixed(0)} kPa`}
           </div>
         </Html>
       )}
@@ -1039,6 +1089,8 @@ export function PathologyMesh3D({
   edemaFactor,
   clippingPlanes,
   showLabels = false,
+  interventionFraction = 0,
+  isClipped = false,
 }: PathologyMesh3DProps) {
   if (result.pathologyId === "none") {
     return null;
@@ -1052,6 +1104,7 @@ export function PathologyMesh3D({
           edemaFactor={edemaFactor}
           clippingPlanes={clippingPlanes}
           showLabels={showLabels}
+          interventionFraction={interventionFraction}
         />
       );
     case "intraventricular_tumor":
@@ -1061,6 +1114,7 @@ export function PathologyMesh3D({
           edemaFactor={edemaFactor}
           clippingPlanes={clippingPlanes}
           showLabels={showLabels}
+          interventionFraction={interventionFraction}
         />
       );
     case "acoma_aneurysm":
@@ -1070,6 +1124,7 @@ export function PathologyMesh3D({
           edemaFactor={edemaFactor}
           clippingPlanes={clippingPlanes}
           showLabels={showLabels}
+          isClipped={isClipped}
         />
       );
     case "moyamoya_vasculopathy":

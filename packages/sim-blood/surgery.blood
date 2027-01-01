@@ -1,0 +1,542 @@
+namespace sim_blood
+
+/// Canonical Stage 5 surgical approach codes (shared verbatim with `@simforge/sim-core-ts`).
+pub const SURGERY_APPROACH_PTERIONAL: u32 = 0u32
+pub const SURGERY_APPROACH_SUPRAORBITAL_KEYHOLE: u32 = 1u32
+pub const SURGERY_APPROACH_INTERHEMISPHERIC: u32 = 2u32
+pub const SURGERY_APPROACH_SUBOCCIPITAL: u32 = 3u32
+
+pub const SURGERY_PHASE_COUNT: u64 = 6u64
+pub const SURGERY_PHASE_METRIC_COUNT: u64 = 12u64
+pub const SURGERY_TOTAL_PHASE_FLOATS: u64 = 72u64
+pub const SURGERY_SUMMARY_METRIC_COUNT: u64 = 6u64
+
+priv const SURGERY_DEG_TO_RAD: f64 = 0.017453292519943295
+
+/// Refinement type enforcing canonical surgical approach codes in [0, 3].
+pub type ApproachCode = u32 where self <= 3u32
+
+/// Refinement type enforcing controlled intra-op cisternal CSF drainage in [0.0, 45.0] mL.
+pub type CsfDrainageMl = f64 where self >= 0.0 && self <= 45.0
+
+/// Refinement type enforcing surgical head elevation angle in [0.0, 75.0] degrees.
+pub type HeadElevationDeg = f64 where self >= 0.0 && self <= 75.0
+
+/// Refinement type enforcing post-operative recovery window in [1.0, 14.0] days.
+pub type RecoveryDays = f64 where self >= 1.0 && self <= 14.0
+
+/// Validated Stage 5 Perioperative Craniotomy, Durotomy & Cranial Dynamics input configuration.
+/// Kept affine (non-Copy) per `blood lint[large_copy_struct]`.
+pub struct SurgeryConfig {
+    pub approach_code: ApproachCode,
+    pub pathology_code: PathologyCode,
+    pub progression: UnitInterval,
+    pub chronicity_months: ChronicityMonths,
+    pub edema_factor: UnitInterval,
+    pub map_mmhg: MapMmHg,
+    pub intra_op_csf_drainage_ml: CsfDrainageMl,
+    pub retraction_intensity: UnitInterval,
+    pub intervention_fraction: UnitInterval,
+    pub head_elevation_deg: HeadElevationDeg,
+    pub post_op_recovery_days: RecoveryDays,
+}
+
+/// Deterministic Stage 5 perioperative summary KPIs.
+@derive(Copy)
+pub struct SurgerySummary {
+    pub overall_safety_score: f64,
+    pub safety_verdict_code: u32,
+    pub peak_nav_drift_mm: f64,
+    pub peak_retractor_pressure_mmhg: f64,
+    pub durotomy_transmural_delta_kpa: f64,
+    pub post_op_re_expansion_pct: f64,
+    pub post_op_icp_reduction_mmhg: f64,
+}
+
+priv fn surg_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn surg_approach_flap_area_cm2(code: u32) -> f64 {
+    if code == SURGERY_APPROACH_PTERIONAL {
+        std.f64.PI * 2.6 * 2.6
+    } else if code == SURGERY_APPROACH_SUPRAORBITAL_KEYHOLE {
+        std.f64.PI * 1.4 * 1.4
+    } else if code == SURGERY_APPROACH_INTERHEMISPHERIC {
+        std.f64.PI * 2.0 * 2.0
+    } else {
+        std.f64.PI * 2.0 * 2.0
+    }
+}
+
+priv fn surg_approach_corridor_width_mm(code: u32) -> f64 {
+    if code == SURGERY_APPROACH_PTERIONAL {
+        24.0
+    } else if code == SURGERY_APPROACH_SUPRAORBITAL_KEYHOLE {
+        14.0
+    } else if code == SURGERY_APPROACH_INTERHEMISPHERIC {
+        18.0
+    } else {
+        19.0
+    }
+}
+
+priv fn surg_approach_retraction_mult(code: u32) -> f64 {
+    if code == SURGERY_APPROACH_PTERIONAL {
+        1.0
+    } else if code == SURGERY_APPROACH_SUPRAORBITAL_KEYHOLE {
+        1.28
+    } else if code == SURGERY_APPROACH_INTERHEMISPHERIC {
+        1.12
+    } else {
+        0.92
+    }
+}
+
+priv fn surg_approach_pneumo_factor(code: u32) -> f64 {
+    if code == SURGERY_APPROACH_PTERIONAL {
+        1.0
+    } else if code == SURGERY_APPROACH_SUPRAORBITAL_KEYHOLE {
+        0.45
+    } else if code == SURGERY_APPROACH_INTERHEMISPHERIC {
+        0.85
+    } else {
+        1.15
+    }
+}
+
+priv fn surg_is_recommended(approach_code: u32, pathology_code: u32) -> bool {
+    if pathology_code == PATHOLOGY_CODE_NONE {
+        true
+    } else if approach_code == SURGERY_APPROACH_PTERIONAL {
+        pathology_code == PATHOLOGY_CODE_TUBERCULUM_MENINGIOMA
+            || pathology_code == PATHOLOGY_CODE_ACOMA_ANEURYSM
+            || pathology_code == PATHOLOGY_CODE_MOYAMOYA_VASCULOPATHY
+    } else if approach_code == SURGERY_APPROACH_SUPRAORBITAL_KEYHOLE {
+        pathology_code == PATHOLOGY_CODE_TUBERCULUM_MENINGIOMA
+            || pathology_code == PATHOLOGY_CODE_ACOMA_ANEURYSM
+    } else if approach_code == SURGERY_APPROACH_INTERHEMISPHERIC {
+        pathology_code == PATHOLOGY_CODE_INTRAVENTRICULAR_TUMOR
+    } else {
+        false
+    }
+}
+
+priv fn surg_aneurysm_stress_kpa(
+    map_mmhg: f64,
+    phase_icp_mmhg: f64,
+    dome_diameter_mm: f64,
+    progression: f64,
+) -> f64 {
+    let p_tm_raw: f64 = map_mmhg - phase_icp_mmhg
+    let p_tm_mmhg: f64 = if p_tm_raw > 10.0 { p_tm_raw } else { 10.0 }
+    let p_tm_kpa: f64 = p_tm_mmhg * PATHOLOGY_MMHG_TO_KPA
+    let t_raw: f64 = 0.32 - 0.18 * progression
+    let wall_t_mm: f64 = if t_raw > 0.08 { t_raw } else { 0.08 }
+    (p_tm_kpa * (dome_diameter_mm * 0.5)) / (2.0 * wall_t_mm)
+}
+
+priv fn write_phase_row(
+    mut out_phases: [f64],
+    phase_idx: u64,
+    icp: f64,
+    cpp: f64,
+    comp: f64,
+    shift: f64,
+    bulge: f64,
+    retr_p: f64,
+    isch: f64,
+    corr: f64,
+    stress: f64,
+    decomp: f64,
+    pneumo: f64,
+    cvr: f64,
+) {
+    let base: u64 = phase_idx * SURGERY_PHASE_METRIC_COUNT
+    if out_phases.len() >= base + SURGERY_PHASE_METRIC_COUNT {
+        out_phases[base + 0u64] = icp
+        out_phases[base + 1u64] = cpp
+        out_phases[base + 2u64] = comp
+        out_phases[base + 3u64] = shift
+        out_phases[base + 4u64] = bulge
+        out_phases[base + 5u64] = retr_p
+        out_phases[base + 6u64] = isch
+        out_phases[base + 7u64] = corr
+        out_phases[base + 8u64] = stress
+        out_phases[base + 9u64] = decomp
+        out_phases[base + 10u64] = pneumo
+        out_phases[base + 11u64] = cvr
+    }
+}
+
+/// Stage 5 Deterministic Craniotomy, Durotomy & Pre-/Intra-/Post-Operative Cranial Dynamics Solver.
+///
+/// Writes `6 x 12 = 72` per-phase telemetry values into `out_phases[0..72]` and returns
+/// `SurgerySummary`. Bit-exact / IEEE-754 parity with `@simforge/sim-core-ts` (`solveSurgeryTimeline`).
+pub fn solve_surgery_timeline(
+    cfg: SurgeryConfig,
+    mut out_phases: [f64],
+) -> SurgerySummary {
+    let approach_code: u32 = cfg.approach_code
+    let pathology_code: u32 = cfg.pathology_code
+    let progression: f64 = cfg.progression
+    let chronicity_months: f64 = cfg.chronicity_months
+    let edema_factor: f64 = cfg.edema_factor
+    let map_mmhg: f64 = cfg.map_mmhg
+    let csf_drain_ml: f64 = cfg.intra_op_csf_drainage_ml
+    let retr_intensity: f64 = cfg.retraction_intensity
+    let interv_frac: f64 = cfg.intervention_fraction
+    let head_elev_deg: f64 = cfg.head_elevation_deg
+    let recovery_days: f64 = cfg.post_op_recovery_days
+
+    // Stage 4 pre-op pathology homeostasis baseline
+    let dummy_langfitt: [f64; 1] = [0.0]
+    let path_cfg = PathologyConfig {
+        pathology_code: cfg.pathology_code,
+        progression: cfg.progression,
+        chronicity_months: cfg.chronicity_months,
+        edema_factor: cfg.edema_factor,
+        map_mmhg: cfg.map_mmhg,
+    }
+    let base = solve_pathology_homeostasis(path_cfg, mut dummy_langfitt)
+
+    let pre_icp: f64 = base.equilibrium_icp_mmhg
+    let flap_area_cm2: f64 = surg_approach_flap_area_cm2(approach_code)
+    let corridor_base_w: f64 = surg_approach_corridor_width_mm(approach_code)
+    let retr_mult: f64 = surg_approach_retraction_mult(approach_code)
+    let pneumo_factor: f64 = surg_approach_pneumo_factor(approach_code)
+
+    let head_elev_rad: f64 = head_elev_deg * SURGERY_DEG_TO_RAD
+    let sin_elev: f64 = std.f64.sin(head_elev_rad)
+    let chronicity_norm: f64 = surg_clamp_f64((chronicity_months - 1.0) / 59.0, 0.0, 1.0)
+    let recovery_norm: f64 = surg_clamp_f64((recovery_days - 1.0) / 13.0, 0.0, 1.0)
+    let re_expansion_frac: f64 = surg_clamp_f64(
+        0.25 + 0.72 * (1.0 - std.f64.exp(-0.28 * (recovery_days - 1.0))),
+        0.25,
+        0.97,
+    )
+    let day_diff: f64 = recovery_days - 1.5
+    let edema_peak_factor: f64 = std.f64.exp(-(day_diff * day_diff) / 14.0)
+    let is_aneurysm: bool = pathology_code == PATHOLOGY_CODE_ACOMA_ANEURYSM
+    let is_moyamoya: bool = pathology_code == PATHOLOGY_CODE_MOYAMOYA_VASCULOPATHY
+
+    // Phase 0: Pre-Op Baseline (Intact Skull & Dura)
+    let icp0: f64 = pre_icp
+    let cpp0: f64 = if map_mmhg > icp0 { map_mmhg - icp0 } else { 0.0 }
+    let comp0: f64 = base.compliance_reserve_pct
+    let shift0: f64 = 0.0
+    let bulge0: f64 = 0.0
+    let retr_p0: f64 = 0.0
+    let isch0: f64 = 0.0
+    let corr0: f64 = 0.0
+    let stress0: f64 = if is_aneurysm {
+        surg_aneurysm_stress_kpa(map_mmhg, icp0, base.aneurysm_dome_diameter_mm, progression)
+    } else {
+        0.0
+    }
+    let decomp0: f64 = 0.0
+    let pneumo0: f64 = 0.0
+    let cvr0: f64 = base.cerebrovascular_reserve_pct
+
+    // Phase 1: Craniotomy (Bone Flap Lifted, Dura Intact)
+    let bone_relief_raw: f64 = 0.14 + flap_area_cm2 / 90.0
+    let bone_relief_frac: f64 = if bone_relief_raw < 0.32 { bone_relief_raw } else { 0.32 }
+    let icp1_raw: f64 = pre_icp - (pre_icp - PATHOLOGY_BASELINE_ICP_MMHG) * bone_relief_frac
+    let icp1: f64 = if icp1_raw > 9.0 { icp1_raw } else { 9.0 }
+    let cpp1: f64 = if map_mmhg > icp1 { map_mmhg - icp1 } else { 0.0 }
+    let comp_relief_raw: f64 = 0.10 + flap_area_cm2 / 110.0
+    let comp_relief: f64 = if comp_relief_raw < 0.28 { comp_relief_raw } else { 0.28 }
+    let comp1: f64 = surg_clamp_f64(comp0 + (100.0 - comp0) * comp_relief, 0.0, 100.0)
+    let shift1: f64 = surg_clamp_f64((pre_icp - 10.0) * 0.04, 0.0, 1.2)
+    let bulge1: f64 = surg_clamp_f64((pre_icp - 16.0) * 0.05, 0.0, 1.8)
+    let retr_p1: f64 = 0.0
+    let isch1: f64 = 0.0
+    let corr1: f64 = 0.0
+    let stress1: f64 = if is_aneurysm {
+        surg_aneurysm_stress_kpa(map_mmhg, icp1, base.aneurysm_dome_diameter_mm, progression)
+    } else {
+        0.0
+    }
+    let decomp1: f64 = 0.0
+    let pneumo1: f64 = 0.0
+    let cvr1: f64 = surg_clamp_f64(cvr0 + (icp0 - icp1) * 0.25, 5.0, 100.0)
+
+    // Phase 2: Durotomy (Dura Opened to Atmosphere)
+    let icp2: f64 = 2.5 + surg_clamp_f64((pre_icp - 10.0) * 0.18, 0.0, 9.0)
+    let cpp2: f64 = if map_mmhg > icp2 { map_mmhg - icp2 } else { 0.0 }
+    let pre_icp_excess18: f64 = if pre_icp > 18.0 { pre_icp - 18.0 } else { 0.0 }
+    let comp2: f64 = surg_clamp_f64(82.0 - pre_icp_excess18 * 1.15, 25.0, 96.0)
+    let bulge2: f64 = surg_clamp_f64((pre_icp - 15.0) * 0.16, 0.0, 6.5)
+    let shift2: f64 = bulge2 + 0.6
+    let retr_p2: f64 = 0.0
+    let isch2: f64 = 0.0
+    let corr2: f64 = surg_clamp_f64(corridor_base_w * 0.65 - bulge2 * 1.1, 4.0, 42.0)
+    let stress2: f64 = if is_aneurysm {
+        surg_aneurysm_stress_kpa(map_mmhg, icp2, base.aneurysm_dome_diameter_mm, progression)
+    } else {
+        0.0
+    }
+    let decomp2: f64 = 0.0
+    let pneumo2: f64 = 0.0
+    let cvr2: f64 = surg_clamp_f64(cvr0 + (icp0 - icp2) * 0.35, 5.0, 100.0)
+
+    // Phase 3: Controlled Cisternal CSF Drainage & Corridor Retraction
+    let icp3_raw: f64 = icp2 - csf_drain_ml * 0.06 + retr_intensity * 3.2
+    let icp3: f64 = if icp3_raw > 1.5 { icp3_raw } else { 1.5 }
+    let cpp3: f64 = if map_mmhg > icp3 { map_mmhg - icp3 } else { 0.0 }
+    let comp3: f64 = surg_clamp_f64(
+        comp2 + csf_drain_ml * 0.55 - retr_intensity * 14.0,
+        20.0,
+        98.0,
+    )
+    let shift3: f64 = surg_clamp_f64(
+        0.8 + csf_drain_ml * 0.17 * (0.65 + 0.75 * sin_elev) + retr_intensity * 2.8,
+        0.0,
+        16.0,
+    )
+    let bulge3: f64 = surg_clamp_f64(bulge2 - csf_drain_ml * 0.14, 0.0, 6.5)
+    let pre_icp_excess16: f64 = if pre_icp > 16.0 { pre_icp - 16.0 } else { 0.0 }
+    let retr_p3: f64 = surg_clamp_f64(
+        (14.0 + 38.0 * retr_intensity)
+            * retr_mult
+            * (1.0 - 0.48 * (csf_drain_ml / 45.0))
+            * (1.0 + pre_icp_excess16 * 0.015),
+        4.0,
+        75.0,
+    )
+    let isch3_raw: f64 = if retr_p3 > 18.0 { (retr_p3 - 18.0) * 2.4 } else { 0.0 }
+    let isch3: f64 = surg_clamp_f64(isch3_raw, 0.0, 100.0)
+    let corr3: f64 = surg_clamp_f64(
+        corridor_base_w + 0.24 * csf_drain_ml + 7.5 * retr_intensity - bulge3 * 1.1,
+        4.0,
+        48.0,
+    )
+    let stress3: f64 = if is_aneurysm {
+        surg_aneurysm_stress_kpa(map_mmhg, icp3, base.aneurysm_dome_diameter_mm, progression)
+    } else {
+        0.0
+    }
+    let decomp3: f64 = 0.0
+    let pneumo3: f64 = surg_clamp_f64(
+        csf_drain_ml * 0.25 * pneumo_factor * (0.55 + 0.85 * sin_elev),
+        0.0,
+        30.0,
+    )
+    let cvr3: f64 = surg_clamp_f64(cvr2 - isch3 * 0.22, 5.0, 100.0)
+
+    // Phase 4: Lesion Intervention (Resection / Clipping / Bypass)
+    let icp4_raw: f64 = icp3 - base.lesion_volume_ml * interv_frac * 0.08
+    let icp4: f64 = if icp4_raw > 1.5 { icp4_raw } else { 1.5 }
+    let cpp4: f64 = if map_mmhg > icp4 { map_mmhg - icp4 } else { 0.0 }
+    let comp4: f64 = surg_clamp_f64(
+        comp3 + base.lesion_volume_ml * interv_frac * 0.65,
+        25.0,
+        99.0,
+    )
+    let shift4: f64 = surg_clamp_f64(
+        shift3 + base.lesion_volume_ml * interv_frac * 0.14,
+        0.0,
+        18.0,
+    )
+    let bulge4: f64 = surg_clamp_f64(bulge3 - base.lesion_volume_ml * interv_frac * 0.12, 0.0, 6.5)
+    let retr_p4: f64 = surg_clamp_f64(retr_p3 * (1.0 - 0.18 * interv_frac), 4.0, 75.0)
+    let isch4_raw: f64 = if retr_p4 > 18.0 { (retr_p4 - 18.0) * 2.4 } else { 0.0 }
+    let isch4: f64 = surg_clamp_f64(isch4_raw, 0.0, 100.0)
+    let corr4: f64 = surg_clamp_f64(
+        corridor_base_w
+            + 0.24 * csf_drain_ml
+            + 7.5 * retr_intensity
+            + base.lesion_volume_ml * interv_frac * 0.22
+            - bulge4 * 1.1,
+        4.0,
+        52.0,
+    )
+    let stress4: f64 = if is_aneurysm {
+        surg_aneurysm_stress_kpa(map_mmhg, icp4, base.aneurysm_dome_diameter_mm, progression)
+            * (1.0 - interv_frac)
+    } else {
+        0.0
+    }
+    let decomp4: f64 = if pathology_code == PATHOLOGY_CODE_NONE {
+        0.0
+    } else {
+        surg_clamp_f64(interv_frac * 85.0, 0.0, 100.0)
+    }
+    let pneumo4: f64 = surg_clamp_f64(
+        (csf_drain_ml * 0.35 + base.lesion_volume_ml * interv_frac * 0.25)
+            * pneumo_factor
+            * (0.55 + 0.85 * sin_elev),
+        0.0,
+        40.0,
+    )
+    let cvr4: f64 = if is_moyamoya {
+        surg_clamp_f64(cvr3 + 52.0 * interv_frac * 0.55, 5.0, 96.0)
+    } else {
+        surg_clamp_f64(cvr3 + (icp3 - icp4) * 0.30 + interv_frac * 4.0, 5.0, 100.0)
+    }
+
+    // Phase 5: Post-Op Closure & Recovery Monro-Kellie / Langfitt Equilibrium
+    let pneumo5: f64 = surg_clamp_f64(
+        (csf_drain_ml * 0.45 + base.lesion_volume_ml * interv_frac * 0.35)
+            * pneumo_factor
+            * (0.55 + 0.85 * sin_elev)
+            * std.f64.exp(-0.18 * (recovery_days - 1.0)),
+        0.0,
+        48.0,
+    )
+    let residual_lesion_ml: f64 = base.lesion_volume_ml * (1.0 - interv_frac)
+    let residual_hydro_ml: f64 = base.hydrocephalus_volume_ml * (1.0 - 0.85 * interv_frac)
+    let residual_pre_op_edema_ml: f64 =
+        base.edema_volume_ml * (1.0 - 0.65 * interv_frac * (0.4 + 0.6 * recovery_norm))
+    let reactive_edema_ml: f64 = (1.5
+        + 4.5 * retr_intensity * retr_mult
+        + 0.25 * base.lesion_volume_ml * interv_frac)
+        * (0.45 + 0.55 * edema_factor)
+        * edema_peak_factor
+    let post_op_volume_load_ml: f64 = residual_lesion_ml
+        + residual_hydro_ml
+        + residual_pre_op_edema_ml
+        + reactive_edema_ml
+        + 0.35 * pneumo5
+
+    let residual_monro_obs_pct: f64 = base.monro_obstruction_pct * (1.0 - 0.85 * interv_frac)
+    let post_op_cap_csf_ml: f64 =
+        (30.0 + 24.0 * chronicity_norm) * (1.0 - 0.55 * (residual_monro_obs_pct / 100.0))
+    let post_eq = evaluate_langfitt_equilibrium(
+        post_op_volume_load_ml,
+        post_op_cap_csf_ml,
+        base.cap_ven_ml,
+        base.elastance_per_ml,
+    )
+
+    let icp5: f64 = post_eq.icp_mmhg
+    let cpp5: f64 = if map_mmhg > icp5 { map_mmhg - icp5 } else { 0.0 }
+    let post_csf_denom: f64 = if post_op_cap_csf_ml > 1.0 { post_op_cap_csf_ml } else { 1.0 }
+    let comp5: f64 = surg_clamp_f64(
+        100.0
+            * std.f64.exp(-0.075 * (icp5 - PATHOLOGY_BASELINE_ICP_MMHG))
+            * (1.0 - 0.35 * (post_eq.csf_compensated_ml / post_csf_denom)),
+        0.0,
+        100.0,
+    )
+    let shift5: f64 = shift4 * (1.0 - re_expansion_frac * 0.72)
+    let bulge5: f64 = 0.0
+    let retr_p5: f64 = 0.0
+    let isch5: f64 = 0.0
+    let corr5: f64 = 0.0
+    let stress5: f64 = if is_aneurysm {
+        surg_aneurysm_stress_kpa(map_mmhg, icp5, base.aneurysm_dome_diameter_mm, progression)
+            * (1.0 - interv_frac)
+    } else {
+        0.0
+    }
+    let decomp5: f64 = if pathology_code == PATHOLOGY_CODE_NONE {
+        0.0
+    } else {
+        surg_clamp_f64(interv_frac * (72.0 + 24.0 * recovery_norm), 0.0, 100.0)
+    }
+    let icp_drop_pre_to_post: f64 = if pre_icp > icp5 { pre_icp - icp5 } else { 0.0 }
+    let cvr5: f64 = if is_moyamoya {
+        surg_clamp_f64(
+            base.cerebrovascular_reserve_pct + 52.0 * interv_frac * (0.65 + 0.35 * recovery_norm),
+            5.0,
+            96.0,
+        )
+    } else {
+        surg_clamp_f64(
+            base.cerebrovascular_reserve_pct
+                + icp_drop_pre_to_post * 1.15
+                + interv_frac
+                    * (100.0 - base.cerebrovascular_reserve_pct)
+                    * (0.45 + 0.35 * recovery_norm)
+                - isch3 * 0.08 * edema_peak_factor,
+            5.0,
+            100.0,
+        )
+    }
+
+    // Write 6 x 12 = 72 phase telemetry floats
+    write_phase_row(mut out_phases, 0u64, icp0, cpp0, comp0, shift0, bulge0, retr_p0, isch0, corr0, stress0, decomp0, pneumo0, cvr0)
+    write_phase_row(mut out_phases, 1u64, icp1, cpp1, comp1, shift1, bulge1, retr_p1, isch1, corr1, stress1, decomp1, pneumo1, cvr1)
+    write_phase_row(mut out_phases, 2u64, icp2, cpp2, comp2, shift2, bulge2, retr_p2, isch2, corr2, stress2, decomp2, pneumo2, cvr2)
+    write_phase_row(mut out_phases, 3u64, icp3, cpp3, comp3, shift3, bulge3, retr_p3, isch3, corr3, stress3, decomp3, pneumo3, cvr3)
+    write_phase_row(mut out_phases, 4u64, icp4, cpp4, comp4, shift4, bulge4, retr_p4, isch4, corr4, stress4, decomp4, pneumo4, cvr4)
+    write_phase_row(mut out_phases, 5u64, icp5, cpp5, comp5, shift5, bulge5, retr_p5, isch5, corr5, stress5, decomp5, pneumo5, cvr5)
+
+    // Summary KPIs & Safety Verdict
+    let peak_nav_drift_mm: f64 = shift0
+    if shift1 > peak_nav_drift_mm { peak_nav_drift_mm = shift1 }
+    if shift2 > peak_nav_drift_mm { peak_nav_drift_mm = shift2 }
+    if shift3 > peak_nav_drift_mm { peak_nav_drift_mm = shift3 }
+    if shift4 > peak_nav_drift_mm { peak_nav_drift_mm = shift4 }
+    if shift5 > peak_nav_drift_mm { peak_nav_drift_mm = shift5 }
+
+    let peak_retractor_pressure_mmhg: f64 = if retr_p3 > retr_p4 { retr_p3 } else { retr_p4 }
+    let peak_ischemia_pct: f64 = if isch3 > isch4 { isch3 } else { isch4 }
+
+    let durotomy_transmural_delta_kpa: f64 = stress2 - stress0
+    let post_op_re_expansion_pct: f64 = re_expansion_frac * 100.0
+    let post_op_icp_reduction_mmhg: f64 = icp0 - icp5
+    let recommended: bool = surg_is_recommended(approach_code, pathology_code)
+
+    let pen_ischemia: f64 = peak_ischemia_pct * 0.42
+    let pen_bulge: f64 = bulge2 * 4.5
+    let pen_drift: f64 = if peak_nav_drift_mm > 5.0 { (peak_nav_drift_mm - 5.0) * 2.2 } else { 0.0 }
+    let pen_pneumo: f64 = if pneumo5 > 8.0 { (pneumo5 - 8.0) * 1.1 } else { 0.0 }
+    let pen_post_icp: f64 = if icp5 > 16.0 { (icp5 - 16.0) * 1.8 } else { 0.0 }
+    let pen_duro_stress_raw: f64 = if durotomy_transmural_delta_kpa > 0.0 {
+        durotomy_transmural_delta_kpa * 0.45
+    } else {
+        0.0
+    }
+    let pen_duro_stress: f64 = if pen_duro_stress_raw < 18.0 { pen_duro_stress_raw } else { 18.0 }
+    let pen_resid_stress_raw: f64 = stress5 * 0.08
+    let pen_resid_stress: f64 = if pen_resid_stress_raw < 25.0 { pen_resid_stress_raw } else { 25.0 }
+    let pen_low_cvr: f64 = if cvr5 < 45.0 { (45.0 - cvr5) * 0.85 } else { 0.0 }
+    let pen_mismatch: f64 = if recommended { 0.0 } else { 8.0 }
+
+    let overall_safety_score: f64 = surg_clamp_f64(
+        100.0
+            - (pen_ischemia
+                + pen_bulge
+                + pen_drift
+                + pen_pneumo
+                + pen_post_icp
+                + pen_duro_stress
+                + pen_resid_stress
+                + pen_low_cvr
+                + pen_mismatch),
+        0.0,
+        100.0,
+    )
+
+    let safety_verdict_code: u32 = if overall_safety_score >= 75.0
+        && peak_retractor_pressure_mmhg < 28.0
+        && icp5 < 20.0
+    {
+        0u32
+    } else if overall_safety_score >= 50.0
+        && peak_retractor_pressure_mmhg < 42.0
+        && icp5 < 28.0
+    {
+        1u32
+    } else {
+        2u32
+    }
+
+    SurgerySummary {
+        overall_safety_score: overall_safety_score,
+        safety_verdict_code: safety_verdict_code,
+        peak_nav_drift_mm: peak_nav_drift_mm,
+        peak_retractor_pressure_mmhg: peak_retractor_pressure_mmhg,
+        durotomy_transmural_delta_kpa: durotomy_transmural_delta_kpa,
+        post_op_re_expansion_pct: post_op_re_expansion_pct,
+        post_op_icp_reduction_mmhg: post_op_icp_reduction_mmhg,
+    }
+}

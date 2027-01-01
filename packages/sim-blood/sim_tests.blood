@@ -686,3 +686,165 @@ test "property: pathology ICP is monotonic with progression, CPP equals max(0, M
         k += 1u64
     }
 }
+
+// ── 7. Stage 5 Craniotomy, Durotomy & Perioperative Cranial Dynamics Tests ───────
+
+test "surgery refinement types guard ApproachCode, CsfDrainageMl, HeadElevationDeg, and RecoveryDays" {
+    assert ApproachCode.check(0u32).is_some()
+    assert ApproachCode.check(3u32).is_some()
+    assert ApproachCode.check(4u32).is_none()
+
+    assert CsfDrainageMl.check(-0.1).is_none()
+    assert CsfDrainageMl.check(45.1).is_none()
+    assert CsfDrainageMl.check(0.0).is_some()
+    assert CsfDrainageMl.check(22.0).is_some()
+    assert CsfDrainageMl.check(45.0).is_some()
+
+    assert HeadElevationDeg.check(-1.0).is_none()
+    assert HeadElevationDeg.check(75.5).is_none()
+    assert HeadElevationDeg.check(0.0).is_some()
+    assert HeadElevationDeg.check(75.0).is_some()
+
+    assert RecoveryDays.check(0.5).is_none()
+    assert RecoveryDays.check(14.5).is_none()
+    assert RecoveryDays.check(1.0).is_some()
+    assert RecoveryDays.check(7.0).is_some()
+    assert RecoveryDays.check(14.0).is_some()
+}
+
+test "surgery solver reproduces perioperative dynamics across 4 clinical scenarios and WASM export" {
+    // 1. Pterional AComA clipping: durotomy transmural spike + clipping secures to 0 kPa
+    let ph_acoma: [f64; 72] = [0.0; 72]
+    let sum_acoma: [f64; 6] = [0.0; 6]
+    let rc1: u32 = sim_blood_solve_surgery(0u32, 3u32, 0.60, 18.0, 0.25, 95.0, 22.0, 0.30, 1.0, 20.0, 7.0, mut ph_acoma, mut sum_acoma)
+    assert rc1 == 1u32
+    // Phase 2 durotomy ICP < Phase 0 pre-op ICP, aneurysm stress spikes, clipped phase 4 & 5 == 0 kPa
+    assert ph_acoma[24u64] < ph_acoma[0u64]
+    assert ph_acoma[32u64] > ph_acoma[8u64]
+    assert sum_acoma[4u64] > 10.0
+    assert approx_eq(ph_acoma[56u64], 0.0, 1e-12)
+    assert approx_eq(ph_acoma[68u64], 0.0, 1e-12)
+
+    // 2. Supraorbital Keyhole Meningioma: CSF drainage reduces retractor pressure; keyhole reduces pneumocephalus vs pterional
+    let ph_kh_csf: [f64; 72] = [0.0; 72]
+    let sum_kh_csf: [f64; 6] = [0.0; 6]
+    let ph_kh_nocsf: [f64; 72] = [0.0; 72]
+    let sum_kh_nocsf: [f64; 6] = [0.0; 6]
+    let ph_pt: [f64; 72] = [0.0; 72]
+    let sum_pt: [f64; 6] = [0.0; 6]
+    let _ = sim_blood_solve_surgery(1u32, 1u32, 0.65, 24.0, 0.45, 90.0, 30.0, 0.28, 0.95, 20.0, 7.0, mut ph_kh_csf, mut sum_kh_csf)
+    let _ = sim_blood_solve_surgery(1u32, 1u32, 0.65, 24.0, 0.45, 90.0, 0.0, 0.28, 0.95, 20.0, 7.0, mut ph_kh_nocsf, mut sum_kh_nocsf)
+    let _ = sim_blood_solve_surgery(0u32, 1u32, 0.65, 24.0, 0.45, 90.0, 30.0, 0.28, 0.95, 20.0, 7.0, mut ph_pt, mut sum_pt)
+    assert sum_kh_csf[3u64] < sum_kh_nocsf[3u64] * 0.72
+    assert ph_kh_csf[70u64] < ph_pt[70u64] * 0.5
+    assert ph_kh_csf[62u64] > ph_kh_csf[2u64]
+
+    // 3. Interhemispheric Intraventricular Tumor: high ICP cortical bulge on durotomy, huge post-op compliance recovery
+    let ph_iv: [f64; 72] = [0.0; 72]
+    let sum_iv: [f64; 6] = [0.0; 6]
+    let _ = sim_blood_solve_surgery(2u32, 2u32, 0.80, 6.0, 0.55, 90.0, 25.0, 0.38, 0.95, 20.0, 14.0, mut ph_iv, mut sum_iv)
+    assert ph_iv[0u64] > 35.0
+    assert ph_iv[28u64] > 3.0
+    assert approx_eq(ph_iv[64u64], 0.0, 1e-12)
+    assert ph_iv[60u64] < 15.0
+    assert ph_iv[62u64] > ph_iv[2u64] + 50.0
+
+    // 4. Pterional Moyamoya Bypass: post-op CVR jumps markedly above pre-op exhausted baseline
+    let ph_mm: [f64; 72] = [0.0; 72]
+    let sum_mm: [f64; 6] = [0.0; 6]
+    let _ = sim_blood_solve_surgery(0u32, 4u32, 0.80, 24.0, 0.35, 90.0, 20.0, 0.28, 0.95, 20.0, 7.0, mut ph_mm, mut sum_mm)
+    assert ph_mm[11u64] < 40.0
+    assert ph_mm[71u64] > ph_mm[11u64] + 35.0
+    assert ph_mm[71u64] <= 96.0
+}
+
+test "property: durotomy ICP drop spikes aneurysm transmural stress, clipping secures dome to 0 kPa, and resection improves post-op compliance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let app: u32 = t.pick(4u64).to_u32()
+    let prog: f64 = 0.15 + t.pick(86u64).to_f64() * 0.01
+    let prog_c: f64 = if prog > 1.0 { 1.0 } else { prog }
+    let chron: f64 = 1.0 + t.pick(59u64).to_f64()
+    let edema: f64 = t.pick(101u64).to_f64() * 0.01
+    let map: f64 = 70.0 + t.pick(50u64).to_f64()
+    let csf: f64 = t.pick(46u64).to_f64()
+    let csf_c: f64 = if csf > 45.0 { 45.0 } else { csf }
+    let retr: f64 = t.pick(101u64).to_f64() * 0.01
+    let elev: f64 = t.pick(76u64).to_f64()
+    let elev_c: f64 = if elev > 75.0 { 75.0 } else { elev }
+    let days: f64 = 1.0 + t.pick(14u64).to_f64()
+    let days_c: f64 = if days > 14.0 { 14.0 } else { days }
+
+    // A) AComA aneurysm: durotomy ICP drop strictly increases transmural wall stress, and clipping (1.0) secures dome to 0.0 kPa
+    let ph_an: [f64; 72] = [0.0; 72]
+    let s_an = solve_surgery_timeline(
+        SurgeryConfig {
+            approach_code: ApproachCode(app),
+            pathology_code: PathologyCode(PATHOLOGY_CODE_ACOMA_ANEURYSM),
+            progression: UnitInterval(prog_c),
+            chronicity_months: ChronicityMonths(chron),
+            edema_factor: UnitInterval(edema),
+            map_mmhg: MapMmHg(map),
+            intra_op_csf_drainage_ml: CsfDrainageMl(csf_c),
+            retraction_intensity: UnitInterval(retr),
+            intervention_fraction: UnitInterval(1.0),
+            head_elevation_deg: HeadElevationDeg(elev_c),
+            post_op_recovery_days: RecoveryDays(days_c),
+        },
+        mut ph_an,
+    )
+    assert ph_an[24u64] < ph_an[0u64]
+    assert ph_an[32u64] > ph_an[8u64]
+    assert s_an.durotomy_transmural_delta_kpa > 0.0
+    assert approx_eq(ph_an[56u64], 0.0, 1e-12)
+    assert approx_eq(ph_an[68u64], 0.0, 1e-12)
+    assert s_an.overall_safety_score >= 0.0 && s_an.overall_safety_score <= 100.0
+    assert s_an.safety_verdict_code <= 2u32
+
+    // B) Tumor resection (meningioma or intraventricular): higher intervention fraction strictly improves post-op compliance & reduces post-op ICP
+    let tumor_code: u32 = if t.pick(2u64) == 0u64 {
+        PATHOLOGY_CODE_TUBERCULUM_MENINGIOMA
+    } else {
+        PATHOLOGY_CODE_INTRAVENTRICULAR_TUMOR
+    }
+    let f_lo: f64 = t.pick(50u64).to_f64() * 0.01
+    let f_hi_raw: f64 = f_lo + 0.10 + t.pick(41u64).to_f64() * 0.01
+    let f_hi: f64 = if f_hi_raw > 1.0 { 1.0 } else { f_hi_raw }
+
+    let ph_lo: [f64; 72] = [0.0; 72]
+    let ph_hi: [f64; 72] = [0.0; 72]
+    let _ = solve_surgery_timeline(
+        SurgeryConfig {
+            approach_code: ApproachCode(app),
+            pathology_code: PathologyCode(tumor_code),
+            progression: UnitInterval(prog_c),
+            chronicity_months: ChronicityMonths(chron),
+            edema_factor: UnitInterval(edema),
+            map_mmhg: MapMmHg(map),
+            intra_op_csf_drainage_ml: CsfDrainageMl(csf_c),
+            retraction_intensity: UnitInterval(retr),
+            intervention_fraction: UnitInterval(f_lo),
+            head_elevation_deg: HeadElevationDeg(elev_c),
+            post_op_recovery_days: RecoveryDays(days_c),
+        },
+        mut ph_lo,
+    )
+    let _ = solve_surgery_timeline(
+        SurgeryConfig {
+            approach_code: ApproachCode(app),
+            pathology_code: PathologyCode(tumor_code),
+            progression: UnitInterval(prog_c),
+            chronicity_months: ChronicityMonths(chron),
+            edema_factor: UnitInterval(edema),
+            map_mmhg: MapMmHg(map),
+            intra_op_csf_drainage_ml: CsfDrainageMl(csf_c),
+            retraction_intensity: UnitInterval(retr),
+            intervention_fraction: UnitInterval(f_hi),
+            head_elevation_deg: HeadElevationDeg(elev_c),
+            post_op_recovery_days: RecoveryDays(days_c),
+        },
+        mut ph_hi,
+    )
+    // Post-op ICP (slot 60) strictly <= and post-op compliance reserve (slot 62) strictly >= with greater resection
+    assert ph_hi[60u64] <= ph_lo[60u64] + 1e-12
+    assert ph_hi[62u64] >= ph_lo[62u64] - 1e-12
+}

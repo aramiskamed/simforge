@@ -17,6 +17,7 @@ import type {
   MonteCarloResult,
   PathologyHomeostasisResult,
   StructureCategory,
+  SurgeryTimelineResult,
   SyntheticPhantom,
   Vec3,
 } from "@simforge/sim-core-ts";
@@ -31,6 +32,7 @@ import {
   type MniClippingConfig,
 } from "@/components/MniAnatomyAtlasMesh";
 import { PathologyMesh3D } from "@/components/PathologyMesh3D";
+import { SurgicalApproach3D } from "@/components/SurgicalApproach3D";
 
 export {
   DEFAULT_ANATOMY_CONFIG,
@@ -47,7 +49,8 @@ export type CameraPreset =
   | "lateral"
   | "superior"
   | "corridor"
-  | "lesion";
+  | "lesion"
+  | "approach";
 export type SimulationMode = "deterministic" | "stochastic";
 
 export interface NeuroViewport3DHandle {
@@ -75,6 +78,10 @@ export interface NeuroViewport3DProps {
   pathologyResult?: PathologyHomeostasisResult | null;
   pathologyProgression?: number;
   pathologyEdema?: number;
+  surgeryTimeline?: SurgeryTimelineResult | null;
+  surgeryPhaseIndex?: number;
+  showSurgeryOverlay?: boolean;
+  surgeryInterventionFraction?: number;
 }
 
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
@@ -91,6 +98,7 @@ function computeCameraPose(
   entryPoint: Vec3,
   targetPoint: Vec3,
   lesionAnchor?: Vec3 | null,
+  surgeryTimeline?: SurgeryTimelineResult | null,
 ): { position: THREE.Vector3; target: THREE.Vector3 } {
   const entryVec = new THREE.Vector3(...entryPoint);
   const targetVec = new THREE.Vector3(...targetPoint);
@@ -121,6 +129,41 @@ function computeCameraPose(
       return {
         position: anchor.clone().add(obliqueOffset),
         target: anchor,
+      };
+    }
+    case "approach": {
+      if (surgeryTimeline) {
+        const flapCenter = new THREE.Vector3(
+          ...surgeryTimeline.approach.flapCenterSim3d,
+        );
+        const flapNormal = new THREE.Vector3(
+          ...surgeryTimeline.approach.flapNormal,
+        ).normalize();
+        const corridorTarget = new THREE.Vector3(
+          ...surgeryTimeline.corridorTargetSim3d,
+        );
+        const mid = flapCenter.clone().lerp(corridorTarget, 0.44);
+        const refUp =
+          Math.abs(flapNormal.y) > 0.92 ? new THREE.Vector3(0, 0, 1) : UP_AXIS;
+        const sideAxis = new THREE.Vector3()
+          .crossVectors(refUp, flapNormal)
+          .normalize();
+        const localUp = new THREE.Vector3()
+          .crossVectors(flapNormal, sideAxis)
+          .normalize();
+        const position = flapCenter
+          .clone()
+          .addScaledVector(flapNormal, 165)
+          .addScaledVector(localUp, 26)
+          .addScaledVector(sideAxis, 22);
+        return {
+          position,
+          target: mid,
+        };
+      }
+      return {
+        position: new THREE.Vector3(165, 58, 128),
+        target: new THREE.Vector3(18, 6, 12),
       };
     }
     case "corridor": {
@@ -907,6 +950,7 @@ function CameraControllerAndSnapshot({
   entryPoint,
   targetPoint,
   lesionAnchor,
+  surgeryTimeline,
   snapshotFnRef,
 }: {
   cameraPreset: CameraPreset;
@@ -914,6 +958,7 @@ function CameraControllerAndSnapshot({
   entryPoint: Vec3;
   targetPoint: Vec3;
   lesionAnchor?: Vec3 | null;
+  surgeryTimeline?: SurgeryTimelineResult | null;
   snapshotFnRef: React.MutableRefObject<(() => string | null) | null>;
 }) {
   const { camera, gl, scene } = useThree();
@@ -942,6 +987,7 @@ function CameraControllerAndSnapshot({
       entryPoint,
       targetPoint,
       lesionAnchor,
+      surgeryTimeline,
     );
     desiredPosRef.current.copy(pose.position);
     desiredTargetRef.current.copy(pose.target);
@@ -1012,6 +1058,10 @@ export const NeuroViewport3D = forwardRef<
     pathologyResult = null,
     pathologyProgression,
     pathologyEdema,
+    surgeryTimeline = null,
+    surgeryPhaseIndex = 0,
+    showSurgeryOverlay = false,
+    surgeryInterventionFraction,
   },
   ref,
 ) {
@@ -1062,6 +1112,50 @@ export const NeuroViewport3D = forwardRef<
     pathologyResult && pathologyResult.pathologyId !== "none"
       ? pathologyResult.anchorSim3dMm
       : null;
+
+  const isSurgeryActive = Boolean(showSurgeryOverlay && surgeryTimeline);
+  const clampedSurgeryPhase = Math.max(
+    0,
+    Math.min(5, Math.round(surgeryPhaseIndex ?? 0)),
+  );
+  const effectiveInterventionFraction =
+    isSurgeryActive && clampedSurgeryPhase >= 4
+      ? Math.max(
+          0,
+          Math.min(
+            1,
+            surgeryInterventionFraction ??
+              surgeryTimeline?.params.interventionFraction ??
+              0,
+          ),
+        )
+      : 0;
+  const isAneurysmClipped =
+    isSurgeryActive &&
+    surgeryTimeline?.params.pathologyId === "acoma_aneurysm" &&
+    clampedSurgeryPhase >= 4 &&
+    effectiveInterventionFraction >= 0.5;
+
+  const baseVentricularScale = pathologyResult?.ventricularScaleFactor ?? 1.0;
+  const effectiveVentricularScaleFactor = useMemo(() => {
+    if (
+      !isSurgeryActive ||
+      clampedSurgeryPhase < 4 ||
+      baseVentricularScale <= 1.0
+    ) {
+      return baseVentricularScale;
+    }
+    const decompressFrac =
+      clampedSurgeryPhase === 4
+        ? effectiveInterventionFraction * 0.55
+        : effectiveInterventionFraction * 0.85;
+    return 1.0 + (baseVentricularScale - 1.0) * (1.0 - decompressFrac);
+  }, [
+    baseVentricularScale,
+    clampedSurgeryPhase,
+    effectiveInterventionFraction,
+    isSurgeryActive,
+  ]);
 
   useImperativeHandle(
     ref,
@@ -1127,7 +1221,7 @@ export const NeuroViewport3D = forwardRef<
           position={[0, -76, -14]}
         />
 
-        {/* Stage 2 + Stage 3 + Stage 4: High-Fidelity 16-Layer MNI152 Atlas + Ghost Physics + Live Parenchymal Shift + Hydrocephalus Dilation */}
+        {/* Stage 2 + Stage 3 + Stage 4 + Stage 5: High-Fidelity 16-Layer MNI152 Atlas + Ghost Physics + Live Parenchymal Shift + Hydrocephalus Dilation/Decompression */}
         {resolvedAnatomy.showMniAtlas && (
           <MniAnatomyAtlasMesh
             layers={resolvedAnatomy.layers}
@@ -1137,11 +1231,11 @@ export const NeuroViewport3D = forwardRef<
             csfEffacementPct={biomechResult?.csfCisternEffacementPct}
             physicsMask={biomechPhysicsMask}
             showGhostAura={showGhostAura}
-            ventricularScaleFactor={pathologyResult?.ventricularScaleFactor}
+            ventricularScaleFactor={effectiveVentricularScaleFactor}
           />
         )}
 
-        {/* Stage 4: 3D Neuropathology Renderer inside mobile parenchyma group (moves naturally with Biomech shift) */}
+        {/* Stage 4 + Stage 5: 3D Neuropathology Renderer inside mobile parenchyma group (moves naturally with Biomech shift & responds to surgical resection/clipping) */}
         {pathologyResult && pathologyResult.pathologyId !== "none" && (
           <group
             name="pathology-mobile-parenchyma"
@@ -1155,8 +1249,21 @@ export const NeuroViewport3D = forwardRef<
               edemaFactor={pathologyEdema ?? pathologyResult.params.edemaFactor}
               clippingPlanes={activePathologyClipPlanes}
               showLabels={showLabels}
+              interventionFraction={effectiveInterventionFraction}
+              isClipped={isAneurysmClipped}
             />
           </group>
+        )}
+
+        {/* Stage 5: 3D Craniotomy, Durotomy, Microsurgical Corridor, Retractor Blades & Post-Op Pneumocephalus */}
+        {isSurgeryActive && surgeryTimeline && (
+          <SurgicalApproach3D
+            timeline={surgeryTimeline}
+            activePhaseIndex={clampedSurgeryPhase}
+            pathologyId={surgeryTimeline.params.pathologyId}
+            interventionFraction={effectiveInterventionFraction}
+            clippingPlanes={activePathologyClipPlanes}
+          />
         )}
 
         {/* Stage 3: Live 36-Node Monro-Kellie XPBD Displacement Vectors & Gravity Compass */}
@@ -1210,6 +1317,7 @@ export const NeuroViewport3D = forwardRef<
           entryPoint={entryPoint}
           targetPoint={targetPoint}
           lesionAnchor={activeLesionAnchor}
+          surgeryTimeline={surgeryTimeline}
           snapshotFnRef={snapshotFnRef}
         />
       </Canvas>

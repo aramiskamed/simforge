@@ -154,6 +154,31 @@ priv struct PathologyNativeReport {
     scenarios: Vec<PathologyScenarioReport>,
 }
 
+@derive(std.Json)
+priv struct SurgeryScenarioReport {
+    id: str,
+    approach_code: u32,
+    pathology_code: u32,
+    overall_safety_score: f64,
+    safety_verdict_code: u32,
+    peak_nav_drift_mm: f64,
+    peak_retractor_pressure_mmhg: f64,
+    durotomy_transmural_delta_kpa: f64,
+    post_op_re_expansion_pct: f64,
+    post_op_icp_reduction_mmhg: f64,
+    phases_flat: Vec<f64>,
+}
+
+@derive(std.Json)
+priv struct SurgeryNativeReport {
+    engine: str,
+    phase_count: u64,
+    metrics_per_phase: u64,
+    summary_metric_count: u64,
+    benchmark_10000_solves: BiomechBenchRow,
+    scenarios: Vec<SurgeryScenarioReport>,
+}
+
 priv fn failure_factor_name(code: u32) -> str {
     if code == 1u32 {
         "brain_shift"
@@ -736,8 +761,172 @@ priv fn run_pathology_cli() needs { std.sys.Stdio, std.sys.Clock } fails { std.s
     std.sys.Stdio.write_out("$json\n")?
 }
 
+priv fn eval_surgery_scenario(
+    id: str,
+    approach_code: u32,
+    pathology_code: u32,
+    progression: f64,
+    chronicity_months: f64,
+    edema_factor: f64,
+    map_mmhg: f64,
+    csf_drain_ml: f64,
+    retraction_intensity: f64,
+    intervention_fraction: f64,
+    head_elevation_deg: f64,
+    post_op_recovery_days: f64,
+) -> SurgeryScenarioReport {
+    let phases: Vec<f64> = Vec.filled<f64>(SURGERY_TOTAL_PHASE_FLOATS, 0.0)
+    let cfg = SurgeryConfig {
+        approach_code: ApproachCode(approach_code),
+        pathology_code: PathologyCode(pathology_code),
+        progression: UnitInterval(progression),
+        chronicity_months: ChronicityMonths(chronicity_months),
+        edema_factor: UnitInterval(edema_factor),
+        map_mmhg: MapMmHg(map_mmhg),
+        intra_op_csf_drainage_ml: CsfDrainageMl(csf_drain_ml),
+        retraction_intensity: UnitInterval(retraction_intensity),
+        intervention_fraction: UnitInterval(intervention_fraction),
+        head_elevation_deg: HeadElevationDeg(head_elevation_deg),
+        post_op_recovery_days: RecoveryDays(post_op_recovery_days),
+    }
+    let s = solve_surgery_timeline(cfg, mut phases)
+    SurgeryScenarioReport {
+        id: id.clone(),
+        approach_code: approach_code,
+        pathology_code: pathology_code,
+        overall_safety_score: s.overall_safety_score,
+        safety_verdict_code: s.safety_verdict_code,
+        peak_nav_drift_mm: s.peak_nav_drift_mm,
+        peak_retractor_pressure_mmhg: s.peak_retractor_pressure_mmhg,
+        durotomy_transmural_delta_kpa: s.durotomy_transmural_delta_kpa,
+        post_op_re_expansion_pct: s.post_op_re_expansion_pct,
+        post_op_icp_reduction_mmhg: s.post_op_icp_reduction_mmhg,
+        phases_flat: phases,
+    }
+}
+
+priv fn bench_surgery_solves(solves: u32, runs: u32) -> BiomechBenchRow needs { std.sys.Clock } {
+    let apps: [u32; 8] = [0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 0u32, 3u32]
+    let paths: [u32; 8] = [3u32, 3u32, 1u32, 1u32, 2u32, 2u32, 4u32, 0u32]
+    let progs: [f64; 8] = [0.60, 0.85, 0.65, 0.65, 0.80, 0.80, 0.80, 0.0]
+    let chrons: [f64; 8] = [18.0, 18.0, 24.0, 24.0, 6.0, 6.0, 24.0, 12.0]
+    let edemas: [f64; 8] = [0.25, 0.35, 0.45, 0.45, 0.55, 0.55, 0.35, 0.0]
+    let maps: [f64; 8] = [95.0, 110.0, 90.0, 90.0, 90.0, 90.0, 90.0, 88.0]
+    let csfs: [f64; 8] = [22.0, 25.0, 30.0, 0.0, 25.0, 25.0, 20.0, 35.0]
+    let retrs: [f64; 8] = [0.30, 0.40, 0.28, 0.55, 0.38, 0.38, 0.28, 0.35]
+    let intervs: [f64; 8] = [1.0, 0.0, 0.95, 0.95, 0.95, 0.95, 0.95, 0.0]
+    let elevs: [f64; 8] = [20.0, 25.0, 20.0, 20.0, 20.0, 20.0, 20.0, 65.0]
+    let days: [f64; 8] = [7.0, 3.0, 7.0, 2.0, 7.0, 14.0, 7.0, 1.0]
+    let phases: [f64; 72] = [0.0; 72]
+
+    // Warmup
+    let w: u32 = 0u32
+    while w < 500u32 {
+        let idx: u64 = (w % 8u32).to_u64()
+        let cfg = SurgeryConfig {
+            approach_code: ApproachCode(apps[idx]),
+            pathology_code: PathologyCode(paths[idx]),
+            progression: UnitInterval(progs[idx]),
+            chronicity_months: ChronicityMonths(chrons[idx]),
+            edema_factor: UnitInterval(edemas[idx]),
+            map_mmhg: MapMmHg(maps[idx]),
+            intra_op_csf_drainage_ml: CsfDrainageMl(csfs[idx]),
+            retraction_intensity: UnitInterval(retrs[idx]),
+            intervention_fraction: UnitInterval(intervs[idx]),
+            head_elevation_deg: HeadElevationDeg(elevs[idx]),
+            post_op_recovery_days: RecoveryDays(days[idx]),
+        }
+        let _ = solve_surgery_timeline(cfg, mut phases)
+        w += 1u32
+    }
+
+    let times: Vec<f64> = Vec.with_capacity<f64>(runs.to_u64())
+    let r: u32 = 0u32
+    while r < runs {
+        let timer = std.time.Timer.start()
+        let acc: f64 = 0.0
+        let k: u32 = 0u32
+        while k < solves {
+            let idx: u64 = (k % 8u32).to_u64()
+            let cfg = SurgeryConfig {
+                approach_code: ApproachCode(apps[idx]),
+                pathology_code: PathologyCode(paths[idx]),
+                progression: UnitInterval(progs[idx]),
+                chronicity_months: ChronicityMonths(chrons[idx]),
+                edema_factor: UnitInterval(edemas[idx]),
+                map_mmhg: MapMmHg(maps[idx]),
+                intra_op_csf_drainage_ml: CsfDrainageMl(csfs[idx]),
+                retraction_intensity: UnitInterval(retrs[idx]),
+                intervention_fraction: UnitInterval(intervs[idx]),
+                head_elevation_deg: HeadElevationDeg(elevs[idx]),
+                post_op_recovery_days: RecoveryDays(days[idx]),
+            }
+            let res = solve_surgery_timeline(cfg, mut phases)
+            acc += res.overall_safety_score + phases[60u64]
+            k += 1u32
+        }
+        let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1_000_000.0
+        if acc >= 0.0 {
+            times.push(elapsed_ms)
+        }
+        r += 1u32
+    }
+
+    times.sort_unstable_by { a, b =>
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+
+    let mid: u64 = times.len() / 2u64
+    let median_ms: f64 = times[mid]
+    let min_ms: f64 = times[0u64]
+    let max_ms: f64 = times[times.len() - 1u64]
+    let sps: u64 = if median_ms > 0.0 {
+        std.f64.round((solves.to_f64() / median_ms) * 1000.0).to_u64()
+    } else {
+        0u64
+    }
+
+    BiomechBenchRow {
+        solves: solves,
+        runs: runs,
+        median_ms: median_ms,
+        min_ms: min_ms,
+        max_ms: max_ms,
+        solves_per_sec: sps,
+    }
+}
+
+priv fn run_surgery_cli() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let bench_row = bench_surgery_solves(10000u32, 7u32)
+
+    let scenarios: Vec<SurgeryScenarioReport> = []
+    scenarios.push(move eval_surgery_scenario("pterional_acoma_clipped", 0u32, 3u32, 0.60, 18.0, 0.25, 95.0, 22.0, 0.30, 1.0, 20.0, 7.0))
+    scenarios.push(move eval_surgery_scenario("pterional_acoma_unsecured_high_map", 0u32, 3u32, 0.85, 18.0, 0.35, 110.0, 25.0, 0.40, 0.0, 25.0, 3.0))
+    scenarios.push(move eval_surgery_scenario("keyhole_meningioma_optimal", 1u32, 1u32, 0.65, 24.0, 0.45, 90.0, 30.0, 0.28, 0.95, 20.0, 7.0))
+    scenarios.push(move eval_surgery_scenario("keyhole_meningioma_no_csf", 1u32, 1u32, 0.65, 24.0, 0.45, 90.0, 0.0, 0.55, 0.95, 20.0, 2.0))
+    scenarios.push(move eval_surgery_scenario("interhemispheric_intraventricular_day7", 2u32, 2u32, 0.80, 6.0, 0.55, 90.0, 25.0, 0.38, 0.95, 20.0, 7.0))
+    scenarios.push(move eval_surgery_scenario("interhemispheric_intraventricular_day14", 2u32, 2u32, 0.80, 6.0, 0.55, 90.0, 25.0, 0.38, 0.95, 20.0, 14.0))
+    scenarios.push(move eval_surgery_scenario("pterional_moyamoya_bypass", 0u32, 4u32, 0.80, 24.0, 0.35, 90.0, 20.0, 0.28, 0.95, 20.0, 7.0))
+    scenarios.push(move eval_surgery_scenario("suboccipital_sitting_baseline", 3u32, 0u32, 0.0, 12.0, 0.0, 88.0, 35.0, 0.35, 0.0, 65.0, 1.0))
+
+    let report = SurgeryNativeReport {
+        engine: "sim-blood-native",
+        phase_count: SURGERY_PHASE_COUNT,
+        metrics_per_phase: SURGERY_PHASE_METRIC_COUNT,
+        summary_metric_count: SURGERY_SUMMARY_METRIC_COUNT,
+        benchmark_10000_solves: bench_row,
+        scenarios: scenarios,
+    }
+    let json: str = std.json.encode(report)
+    std.sys.Stdio.write_out("$json\n")?
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let args: Vec<str> = std.os.args()
+    if args.len() >= 1u64 && args[0u64] == "--surgery" {
+        run_surgery_cli()?
+        return ()
+    }
     if args.len() >= 1u64 && args[0u64] == "--pathology" {
         run_pathology_cli()?
         return ()
