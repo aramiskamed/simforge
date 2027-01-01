@@ -258,15 +258,27 @@ def build_vascular_and_tract_geometry() -> tuple[
     ]
 
     tract_specs: list[tuple[str, str, list[list[float]], list[float]]] = [
-        # Corticospinal Tracts (Precentral gyrus -> Corona radiata -> Posterior limb IC -> Cerebral peduncle -> Pons)
-        ("cst_r", "Right Corticospinal Tract (CST)", [[28, -20, 60], [26, -18, 36], [22, -14, 12], [15, -17, -8], [8, -19, -24], [5, -22, -40]], [4.2, 3.8, 3.4, 3.2, 3.0, 2.6]),
-        ("cst_l", "Left Corticospinal Tract (CST)", [[-28, -20, 60], [-26, -18, 36], [-22, -14, 12], [-15, -17, -8], [-8, -19, -24], [-5, -22, -40]], [4.2, 3.8, 3.4, 3.2, 3.0, 2.6]),
+        # Corticospinal Tracts (tapered crown -> corona radiata -> posterior limb IC -> cerebral peduncle -> pons)
+        ("cst_r", "Right Corticospinal Tract (CST)", [[28, -20, 58], [26, -18, 36], [22, -14, 12], [15, -17, -8], [8, -19, -24], [5, -22, -40]], [2.2, 3.4, 3.2, 3.0, 2.7, 2.2]),
+        ("cst_l", "Left Corticospinal Tract (CST)", [[-28, -20, 58], [-26, -18, 36], [-22, -14, 12], [-15, -17, -8], [-8, -19, -24], [-5, -22, -40]], [2.2, 3.4, 3.2, 3.0, 2.7, 2.2]),
         # Arcuate Fasciculus (L/R)
-        ("arcuate_r", "Right Arcuate Fasciculus", [[44, 16, 14], [42, -6, 28], [44, -34, 24], [48, -42, 4], [48, -26, -12]], [3.0, 3.2, 3.2, 2.8, 2.5]),
-        ("arcuate_l", "Left Arcuate Fasciculus", [[-44, 16, 14], [-42, -6, 28], [-44, -34, 24], [-48, -42, 4], [-48, -26, -12]], [3.0, 3.2, 3.2, 2.8, 2.5]),
+        ("arcuate_r", "Right Arcuate Fasciculus", [[44, 16, 14], [42, -6, 28], [44, -34, 24], [48, -42, 4], [48, -26, -12]], [2.4, 2.9, 2.9, 2.5, 2.0]),
+        ("arcuate_l", "Left Arcuate Fasciculus", [[-44, 16, 14], [-42, -6, 28], [-44, -34, 24], [-48, -42, 4], [-48, -26, -12]], [2.4, 2.9, 2.9, 2.5, 2.0]),
         # Optic Nerves, Chiasm & Optic Tracts (CN II — critical landmark above tuberculum sellae!)
         ("optic_r", "Right Optic Nerve & Tract (CN II)", [[14, 26, -16], [5, 10, -14], [0, 4, -13], [10, -4, -11], [19, -18, -8]], [1.8, 2.0, 2.3, 1.9, 1.7]),
         ("optic_l", "Left Optic Nerve & Tract (CN II)", [[-14, 26, -16], [-5, 10, -14], [0, 4, -13], [-10, -4, -11], [-19, -18, -8]], [1.8, 2.0, 2.3, 1.9, 1.7]),
+    ]
+
+    # Stage 3 Basal Cranial Nerves (CN II optic chiasm, CN III oculomotor at tentorial notch, CN V trigeminal, CN VII/VIII CPA)
+    nerve_specs: list[tuple[str, str, list[list[float]], list[float]]] = [
+        ("cn2_r", "CN II Right Optic Nerve & Chiasm", [[15, 28, -16], [6, 12, -14], [0, 4, -13], [9, -4, -11], [18, -18, -8]], [1.6, 1.8, 2.1, 1.7, 1.5]),
+        ("cn2_l", "CN II Left Optic Nerve & Chiasm", [[-15, 28, -16], [-6, 12, -14], [0, 4, -13], [-9, -4, -11], [-18, -18, -8]], [1.6, 1.8, 2.1, 1.7, 1.5]),
+        ("cn3_r", "CN III Right Oculomotor Nerve (Tentorial Notch)", [[3.5, -14, -15.5], [7, -8, -16.5], [10.5, -1, -17.5], [12, 6, -18]], [1.1, 1.05, 1.0, 0.95]),
+        ("cn3_l", "CN III Left Oculomotor Nerve (Tentorial Notch)", [[-3.5, -14, -15.5], [-7, -8, -16.5], [-10.5, -1, -17.5], [-12, 6, -18]], [1.1, 1.05, 1.0, 0.95]),
+        ("cn5_r", "CN V Right Trigeminal Nerve (Prepoutine -> Meckel Cave)", [[11, -22, -26], [15, -15, -25.5], [18, -7, -25]], [1.7, 1.6, 1.5]),
+        ("cn5_l", "CN V Left Trigeminal Nerve (Prepontine -> Meckel Cave)", [[-11, -22, -26], [-15, -15, -25.5], [-18, -7, -25]], [1.7, 1.6, 1.5]),
+        ("cn78_r", "CN VII/VIII Right Facial-Vestibulocochlear Complex (CPA)", [[12, -30, -34], [21, -28, -34], [31, -24, -34]], [1.3, 1.25, 1.2]),
+        ("cn78_l", "CN VII/VIII Left Facial-Vestibulocochlear Complex (CPA)", [[-12, -30, -34], [-21, -28, -34], [-31, -24, -34]], [1.3, 1.25, 1.2]),
     ]
 
     analytical_chains: list[dict[str, Any]] = []
@@ -275,24 +287,144 @@ def build_vascular_and_tract_geometry() -> tuple[
         specs: list[tuple[str, str, list[list[float]], list[float]]],
         category: str,
         rgba: tuple[int, int, int, int],
+        *,
+        include_in_chains: bool = True,
     ) -> trimesh.Trimesh:
         meshes: list[trimesh.Trimesh] = []
         for sid, sname, pts, rads in specs:
             v, f, caps = sweep_tube_mni(pts, rads, samples=22, radial_segs=10)
             if len(v) > 0:
                 meshes.append(make_mesh(v, f, rgba))
-                analytical_chains.append({
-                    "id": sid,
-                    "name": sname,
-                    "category": category,
-                    "segments": caps,
-                })
+                if include_in_chains:
+                    analytical_chains.append({
+                        "id": sid,
+                        "name": sname,
+                        "category": category,
+                        "segments": caps,
+                    })
         return trimesh.util.concatenate(meshes)
 
     art_mesh = build_group(arterial_specs, "vessel", (228, 52, 68, 255))
     ven_mesh = build_group(venous_specs, "vessel", (64, 118, 224, 255))
     tract_mesh = build_group(tract_specs, "tract", (244, 196, 78, 255))
-    return art_mesh, ven_mesh, tract_mesh, analytical_chains
+    nerve_mesh = build_group(nerve_specs, "tract", (250, 232, 118, 255), include_in_chains=False)
+    return art_mesh, ven_mesh, tract_mesh, nerve_mesh, analytical_chains
+
+
+def build_dura_falx_tentorium_and_foramen() -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
+    """Build rigid anatomical Falx Cerebri, Tentorium Cerebelli (with tentorial incisura), and Foramen Magnum rim in MNI152 mm."""
+    # 1. Falx Cerebri: thin midline sickle partition (X_mni in [-0.75, +0.75]) between superior vault ridge and inferior free margin
+    n_u = 28
+    # Outer (superior) arch along SSS from crista galli to torcula
+    outer_pts = np.array([
+        [0.0, 62.0, 12.0],
+        [0.0, 56.0, 44.0],
+        [0.0, 26.0, 70.0],
+        [0.0, -18.0, 78.0],
+        [0.0, -64.0, 67.0],
+        [0.0, -96.0, 35.0],
+        [0.0, -100.0, -8.0],
+    ])
+    # Inner (inferior free) arch clearing corpus callosum genu/body/splenium -> straight sinus
+    inner_pts = np.array([
+        [0.0, 54.0, 2.0],
+        [0.0, 44.0, 16.0],
+        [0.0, 22.0, 32.0],
+        [0.0, -12.0, 34.0],
+        [0.0, -40.0, 22.0],
+        [0.0, -66.0, 6.0],
+        [0.0, -98.0, -8.0],
+    ])
+    t_in = np.linspace(0.0, 1.0, len(outer_pts))
+    t_eval = np.linspace(0.0, 1.0, n_u)
+    cs_out = CubicSpline(t_in, outer_pts, axis=0)(t_eval)
+    cs_inn = CubicSpline(t_in, inner_pts, axis=0)(t_eval)
+
+    falx_verts: list[list[float]] = []
+    falx_faces: list[list[int]] = []
+    half_t = 0.65
+    for i in range(n_u):
+        o = cs_out[i]
+        inn = cs_inn[i]
+        falx_verts.append([half_t, float(o[1]), float(o[2])])
+        falx_verts.append([half_t, float(inn[1]), float(inn[2])])
+        falx_verts.append([-half_t, float(o[1]), float(o[2])])
+        falx_verts.append([-half_t, float(inn[1]), float(inn[2])])
+    for i in range(n_u - 1):
+        b0 = i * 4
+        b1 = (i + 1) * 4
+        # Right face (+X)
+        falx_faces.append([b0 + 0, b1 + 0, b1 + 1])
+        falx_faces.append([b0 + 0, b1 + 1, b0 + 1])
+        # Left face (-X)
+        falx_faces.append([b0 + 2, b1 + 3, b1 + 2])
+        falx_faces.append([b0 + 2, b0 + 3, b1 + 3])
+        # Inferior free edge
+        falx_faces.append([b0 + 1, b1 + 1, b1 + 3])
+        falx_faces.append([b0 + 1, b1 + 3, b0 + 3])
+
+    falx_mesh = make_mesh(np.asarray(falx_verts, dtype=np.float32), np.asarray(falx_faces, dtype=np.int32), (214, 218, 228, 255))
+
+    # 2. Tentorium Cerebelli (L/R pitched membrane with anterior U-shaped tentorial incisura around midbrain)
+    tent_meshes: list[trimesh.Trimesh] = [falx_mesh]
+    for side in (-1.0, 1.0):
+        # Angular sweep around midbrain/posterior fossa from anterior clinoid attachment (-16 deg) to torcula (90 deg)
+        n_ang = 20
+        n_rad = 6
+        tv: list[list[float]] = []
+        tf: list[list[int]] = []
+        for ia in range(n_ang):
+            u = ia / (n_ang - 1)  # 0 = anterior petrous apex/incisura edge, 1 = posterior torcula/straight sinus
+            # Inner free margin (incisura -> straight sinus apex)
+            if u < 0.45:
+                s = u / 0.45
+                ix = side * (12.0 + 4.5 * math.sin(s * math.pi))
+                iy = -10.0 - 34.0 * s
+                iz = -14.0 + 22.0 * s
+            else:
+                s = (u - 0.45) / 0.55
+                ix = side * (12.0 * (1.0 - s) + 0.8 * s)
+                iy = -44.0 - 54.0 * s
+                iz = 8.0 - 16.0 * s
+            # Outer attached rim (petrous ridge -> transverse sinus -> torcula)
+            ox = side * (26.0 * (1.0 - u) ** 1.3 + 56.0 * math.sin(u * math.pi * 0.85) + 1.0 * (u ** 2))
+            oy = -20.0 - 80.0 * u
+            oz = -22.0 + 12.0 * u - 4.0 * math.sin(u * math.pi)
+            for ir in range(n_rad):
+                v = ir / (n_rad - 1)
+                px = ix * (1.0 - v) + ox * v
+                py = iy * (1.0 - v) + oy * v
+                # Slight upward tent-like dome curvature
+                pz = iz * (1.0 - v) + oz * v + 3.0 * math.sin(v * math.pi)
+                tv.append([px, py, pz])
+        for ia in range(n_ang - 1):
+            for ir in range(n_rad - 1):
+                p00 = ia * n_rad + ir
+                p10 = (ia + 1) * n_rad + ir
+                p01 = ia * n_rad + (ir + 1)
+                p11 = (ia + 1) * n_rad + (ir + 1)
+                if side > 0:
+                    tf.append([p00, p10, p11])
+                    tf.append([p00, p11, p01])
+                else:
+                    tf.append([p00, p11, p10])
+                    tf.append([p00, p01, p11])
+        tent_meshes.append(make_mesh(np.asarray(tv, dtype=np.float32), np.asarray(tf, dtype=np.int32), (206, 212, 226, 255)))
+
+    dura_mesh = trimesh.util.concatenate(tent_meshes)
+
+    # 3. Foramen Magnum Rim (bony posterior fossa exit gate for tonsillar herniation tracking, centered at [0, -34, -60] MNI)
+    n_ring = 36
+    angles = np.linspace(0.0, 2.0 * math.pi, n_ring, endpoint=False)
+    fm_pts = [
+        [float(16.5 * math.cos(a)), float(-34.0 + 19.5 * math.sin(a)), float(-61.0 + 2.0 * math.cos(a))]
+        for a in angles
+    ]
+    fm_pts.append(fm_pts[0])
+    fm_rads = [2.4] * len(fm_pts)
+    fv, ff, _ = sweep_tube_mni(fm_pts, fm_rads, samples=36, radial_segs=8)
+    foramen_mesh = make_mesh(fv, ff, (218, 214, 200, 255))
+    return dura_mesh, foramen_mesh
 
 
 def main() -> None:
@@ -444,18 +576,33 @@ def main() -> None:
     skull_outer_mesh = make_mesh(v_head, f_head, (204, 214, 228, 255), smooth_iters=6)
     print(f"   skull_outer_contour: {len(skull_outer_mesh.vertices)} verts, {len(skull_outer_mesh.faces)} faces")
 
-    # 3. Arterial tree, venous sinuses & white matter tracts
-    print("6. Sweeping MNI152-registered Circle of Willis, MCA/ACA/PCA, Venous Sinuses & White-Matter Tracts...")
-    art_mesh, ven_mesh, tract_mesh, analytical_chains = build_vascular_and_tract_geometry()
+    # 3. Arterial tree, venous sinuses, white matter tracts, cranial nerves, dura & basal CSF cisterns
+    print("6. Sweeping Circle of Willis, Venous Sinuses, Tracts, Cranial Nerves (CN II/III/V/VII-VIII), Dura & Basal Cisterns...")
+    art_mesh, ven_mesh, tract_mesh, nerve_mesh, analytical_chains = build_vascular_and_tract_geometry()
+    dura_mesh, foramen_mesh = build_dura_falx_tentorium_and_foramen()
+
+    # Basal CSF cisterns (suprasellar, interpeduncular, prepontine, ambient, cisterna magna) from ICBM152 1mm CSF
+    basal_cistern_env = (
+        (
+            # Suprasellar + interpeduncular + prepontine + ambient cisterns
+            (np.abs(X3) <= 26.0) & (Y3 >= -44.0) & (Y3 <= 22.0) & (Z3 >= -48.0) & (Z3 <= -8.0)
+        )
+        | (
+            # Cisterna magna behind medulla / below cerebellum
+            (np.abs(X3) <= 22.0) & (Y3 >= -68.0) & (Y3 <= -40.0) & (Z3 >= -62.0) & (Z3 <= -38.0)
+        )
+    )
+    cistern_vol = np.where(bmask & basal_cistern_env & (csf > 0.42) & (vent_vol < 0.45), csf, 0.0)
+    v_cis, f_cis = extract_isosurface_mni(cistern_vol, aff, level=0.45, step_size=2, keep_top_k=4, min_voxels=30)
+    csf_cisterns_mesh = make_mesh(v_cis, f_cis, (34, 211, 238, 255), smooth_iters=4)
     print(
-        f"   vessels_arterial: {len(art_mesh.faces)} faces | "
-        f"vessels_venous: {len(ven_mesh.faces)} faces | "
-        f"white_matter_tracts: {len(tract_mesh.faces)} faces | "
-        f"analytical chains: {len(analytical_chains)}"
+        f"   vessels_arterial: {len(art_mesh.faces)} | vessels_venous: {len(ven_mesh.faces)} | "
+        f"cranial_nerves: {len(nerve_mesh.faces)} | dura_falx_tentorium: {len(dura_mesh.faces)} | "
+        f"csf_cisterns: {len(csf_cisterns_mesh.faces)} | foramen_magnum: {len(foramen_mesh.faces)}"
     )
 
-    # 4. Assemble named multi-node GLB
-    print("7. Exporting multi-node anatomical GLB...")
+    # 4. Assemble named multi-node GLB (16 anatomical & adjacent mechanical layers)
+    print("7. Exporting multi-node anatomical GLB (16 layers)...")
     scene = trimesh.Scene()
     nodes = [
         ("cortex_left", cortex_meshes["cortex_left"]),
@@ -468,6 +615,10 @@ def main() -> None:
         ("white_matter_tracts", tract_mesh),
         ("vessels_arterial", art_mesh),
         ("vessels_venous", ven_mesh),
+        ("cranial_nerves", nerve_mesh),
+        ("dura_falx_tentorium", dura_mesh),
+        ("csf_cisterns", csf_cisterns_mesh),
+        ("foramen_magnum_rim", foramen_mesh),
         ("skull_inner_vault", skull_inner_mesh),
         ("skull_outer_contour", skull_outer_mesh),
     ]

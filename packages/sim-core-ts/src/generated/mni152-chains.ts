@@ -2625,93 +2625,93 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
       {
         "a": [
           28.0,
-          60.0,
+          58.0,
           -20.0
         ],
         "b": [
-          26.87,
-          45.17,
-          -19.18
+          26.76,
+          43.47,
+          -19.03
         ],
-        "radiusMm": 4.08
+        "radiusMm": 2.66
       },
       {
         "a": [
-          26.87,
-          45.17,
-          -19.18
+          26.76,
+          43.47,
+          -19.03
         ],
         "b": [
-          25.35,
-          30.44,
-          -16.88
+          25.16,
+          29.05,
+          -16.58
         ],
-        "radiusMm": 3.83
+        "radiusMm": 3.29
       },
       {
         "a": [
-          25.35,
-          30.44,
-          -16.88
+          25.16,
+          29.05,
+          -16.58
         ],
         "b": [
-          22.92,
-          15.93,
-          -14.2
+          22.68,
+          14.84,
+          -14.11
         ],
-        "radiusMm": 3.58
+        "radiusMm": 3.36
       },
       {
         "a": [
-          22.92,
-          15.93,
-          -14.2
+          22.68,
+          14.84,
+          -14.11
         ],
         "b": [
-          18.93,
-          1.77,
-          -15.11
+          18.65,
+          0.98,
+          -15.26
         ],
-        "radiusMm": 3.37
+        "radiusMm": 3.16
       },
       {
         "a": [
-          18.93,
-          1.77,
-          -15.11
+          18.65,
+          0.98,
+          -15.26
         ],
         "b": [
-          13.16,
-          -11.91,
-          -17.57
+          12.92,
+          -12.42,
+          -17.63
         ],
-        "radiusMm": 3.23
+        "radiusMm": 3.01
       },
       {
         "a": [
-          13.16,
-          -11.91,
-          -17.57
+          12.92,
+          -12.42,
+          -17.63
         ],
         "b": [
-          7.54,
-          -25.55,
-          -19.23
+          7.46,
+          -25.81,
+          -19.27
         ],
-        "radiusMm": 3.07
+        "radiusMm": 2.8
       },
       {
         "a": [
-          7.54,
-          -25.55,
-          -19.23
+          7.46,
+          -25.81,
+          -19.27
         ],
         "b": [
           5.0,
           -40.0,
           -22.0
         ],
-        "radiusMm": 2.78
+        "radiusMm": 2.43
       }
     ]
   },
@@ -2723,93 +2723,93 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
       {
         "a": [
           -28.0,
-          60.0,
+          58.0,
           -20.0
         ],
         "b": [
-          -26.87,
-          45.17,
-          -19.18
+          -26.76,
+          43.47,
+          -19.03
         ],
-        "radiusMm": 4.08
+        "radiusMm": 2.66
       },
       {
         "a": [
-          -26.87,
-          45.17,
-          -19.18
+          -26.76,
+          43.47,
+          -19.03
         ],
         "b": [
-          -25.35,
-          30.44,
-          -16.88
+          -25.16,
+          29.05,
+          -16.58
         ],
-        "radiusMm": 3.83
+        "radiusMm": 3.29
       },
       {
         "a": [
-          -25.35,
-          30.44,
-          -16.88
+          -25.16,
+          29.05,
+          -16.58
         ],
         "b": [
-          -22.92,
-          15.93,
-          -14.2
+          -22.68,
+          14.84,
+          -14.11
         ],
-        "radiusMm": 3.58
+        "radiusMm": 3.36
       },
       {
         "a": [
-          -22.92,
-          15.93,
-          -14.2
+          -22.68,
+          14.84,
+          -14.11
         ],
         "b": [
-          -18.93,
-          1.77,
-          -15.11
+          -18.65,
+          0.98,
+          -15.26
         ],
-        "radiusMm": 3.37
+        "radiusMm": 3.16
       },
       {
         "a": [
-          -18.93,
-          1.77,
-          -15.11
+          -18.65,
+          0.98,
+          -15.26
         ],
         "b": [
-          -13.16,
-          -11.91,
-          -17.57
+          -12.92,
+          -12.42,
+          -17.63
         ],
-        "radiusMm": 3.23
+        "radiusMm": 3.01
       },
       {
         "a": [
-          -13.16,
-          -11.91,
-          -17.57
+          -12.92,
+          -12.42,
+          -17.63
         ],
         "b": [
-          -7.54,
-          -25.55,
-          -19.23
+          -7.46,
+          -25.81,
+          -19.27
         ],
-        "radiusMm": 3.07
+        "radiusMm": 2.8
       },
       {
         "a": [
-          -7.54,
-          -25.55,
-          -19.23
+          -7.46,
+          -25.81,
+          -19.27
         ],
         "b": [
           -5.0,
           -40.0,
           -22.0
         ],
-        "radiusMm": 2.78
+        "radiusMm": 2.43
       }
     ]
   },
@@ -2829,7 +2829,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           22.7,
           4.76
         ],
-        "radiusMm": 3.06
+        "radiusMm": 2.55
       },
       {
         "a": [
@@ -2842,7 +2842,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           28.61,
           -8.12
         ],
-        "radiusMm": 3.16
+        "radiusMm": 2.82
       },
       {
         "a": [
@@ -2855,7 +2855,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           29.18,
           -22.78
         ],
-        "radiusMm": 3.24
+        "radiusMm": 2.95
       },
       {
         "a": [
@@ -2868,7 +2868,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           22.49,
           -35.61
         ],
-        "radiusMm": 3.22
+        "radiusMm": 2.93
       },
       {
         "a": [
@@ -2881,7 +2881,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           9.37,
           -42.21
         ],
-        "radiusMm": 3.04
+        "radiusMm": 2.75
       },
       {
         "a": [
@@ -2894,7 +2894,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           -2.8,
           -38.14
         ],
-        "radiusMm": 2.79
+        "radiusMm": 2.47
       },
       {
         "a": [
@@ -2907,7 +2907,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           -12.0,
           -26.0
         ],
-        "radiusMm": 2.58
+        "radiusMm": 2.16
       }
     ]
   },
@@ -2927,7 +2927,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           22.7,
           4.76
         ],
-        "radiusMm": 3.06
+        "radiusMm": 2.55
       },
       {
         "a": [
@@ -2940,7 +2940,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           28.61,
           -8.12
         ],
-        "radiusMm": 3.16
+        "radiusMm": 2.82
       },
       {
         "a": [
@@ -2953,7 +2953,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           29.18,
           -22.78
         ],
-        "radiusMm": 3.24
+        "radiusMm": 2.95
       },
       {
         "a": [
@@ -2966,7 +2966,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           22.49,
           -35.61
         ],
-        "radiusMm": 3.22
+        "radiusMm": 2.93
       },
       {
         "a": [
@@ -2979,7 +2979,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           9.37,
           -42.21
         ],
-        "radiusMm": 3.04
+        "radiusMm": 2.75
       },
       {
         "a": [
@@ -2992,7 +2992,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           -2.8,
           -38.14
         ],
-        "radiusMm": 2.79
+        "radiusMm": 2.47
       },
       {
         "a": [
@@ -3005,7 +3005,7 @@ export const MNI152_ANALYTICAL_CHAINS: readonly MniAnalyticalChain[] = [
           -12.0,
           -26.0
         ],
-        "radiusMm": 2.58
+        "radiusMm": 2.16
       }
     ]
   },

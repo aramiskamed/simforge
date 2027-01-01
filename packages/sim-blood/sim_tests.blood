@@ -334,3 +334,205 @@ test "property: enabling more Ghost Physics layers never decreases collision cou
     assert rb.collision_count >= ra.collision_count
     assert rb.det_min_clearance_mm <= ra.det_min_clearance_mm + 1e-12
 }
+
+// ── 5. Stage 3 XPBD Monro-Kellie Cranial Biomechanics Tests ─────────────────────
+
+test "biomechanics refinement types and BiomechNode.SoA canonical 36-node vault bounds" {
+    assert CsfDrainageFraction.check(-0.01).is_none()
+    assert CsfDrainageFraction.check(0.51).is_none()
+    assert CsfDrainageFraction.check(0.0).is_some()
+    assert CsfDrainageFraction.check(0.35).is_some()
+    assert CsfDrainageFraction.check(0.5).is_some()
+
+    assert ParenchymaStiffnessKpa.check(0.79).is_none()
+    assert ParenchymaStiffnessKpa.check(4.01).is_none()
+    assert ParenchymaStiffnessKpa.check(0.8).is_some()
+    assert ParenchymaStiffnessKpa.check(1.8).is_some()
+    assert ParenchymaStiffnessKpa.check(4.0).is_some()
+
+    let lattice = build_biomech_lattice()
+    assert lattice.len() == BIOMECH_NODE_COUNT
+    let v = lattice.view_of()
+    let i: u64 = 0u64
+    while i < BIOMECH_NODE_COUNT {
+        let nx: f64 = (v.rx[i] - BIOMECH_SKULL_CX) / BIOMECH_SKULL_RX
+        let ny: f64 = (v.ry[i] - BIOMECH_SKULL_CY) / BIOMECH_SKULL_RY
+        let nz: f64 = (v.rz[i] - BIOMECH_SKULL_CZ) / BIOMECH_SKULL_RZ
+        let r_norm: f64 = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        assert r_norm < BIOMECH_SKULL_LIMIT
+        i += 1u64
+    }
+}
+
+test "biomechanics 6 surgical positions produce clinically consistent shift and herniation telemetry" {
+    let lattice = build_biomech_lattice()
+    let disp: [f64; 108] = [0.0; 108]
+
+    let supine = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: 0.0,
+            head_roll_deg: 0.0,
+            csf_drainage_fraction: CsfDrainageFraction(0.35),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(1.8),
+            physics_mask: BIOMECH_PHYS_ALL,
+        },
+        mut disp,
+    )
+    assert supine.bulk_shift_z_mm < -3.5
+    assert supine.mean_displacement_mm > 3.5 && supine.mean_displacement_mm < 6.0
+    assert supine.max_displacement_mm > 4.5 && supine.max_displacement_mm < 8.5
+
+    let sitting = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: 90.0,
+            head_roll_deg: 0.0,
+            csf_drainage_fraction: CsfDrainageFraction(0.35),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(1.8),
+            physics_mask: BIOMECH_PHYS_ALL,
+        },
+        mut disp,
+    )
+    assert sitting.bulk_shift_y_mm < -3.0
+    assert sitting.tonsillar_descent_mm > 3.5
+    assert sitting.tonsillar_descent_mm > supine.tonsillar_descent_mm
+
+    let prone = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: 0.0,
+            head_roll_deg: 180.0,
+            csf_drainage_fraction: CsfDrainageFraction(0.35),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(1.8),
+            physics_mask: BIOMECH_PHYS_ALL,
+        },
+        mut disp,
+    )
+    assert prone.bulk_shift_z_mm > 3.5
+
+    let lat_r = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: 0.0,
+            head_roll_deg: 90.0,
+            csf_drainage_fraction: CsfDrainageFraction(0.35),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(1.8),
+            physics_mask: BIOMECH_PHYS_ALL,
+        },
+        mut disp,
+    )
+    assert lat_r.bulk_shift_x_mm > 2.5
+    assert lat_r.midline_shift_mm > 3.5
+
+    let park = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: 20.0,
+            head_roll_deg: -60.0,
+            csf_drainage_fraction: CsfDrainageFraction(0.35),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(1.8),
+            physics_mask: BIOMECH_PHYS_ALL,
+        },
+        mut disp,
+    )
+    assert park.uncal_notch_clearance_mm < 4.5
+    assert park.uncal_risk_pct > 45.0
+}
+
+test "biomechanics Ghost Physics ablations: Skull OFF, Dura OFF, CSF OFF, and WASM ABI export" {
+    let metrics_on: [f64; 18] = [0.0; 18]
+    let disp_on: [f64; 108] = [0.0; 108]
+    let rc_on: u32 = sim_blood_solve_biomech(0.0, 90.0, 0.35, 1.8, BIOMECH_PHYS_ALL, mut metrics_on, mut disp_on)
+    assert rc_on == 1u32
+
+    let metrics_noskull: [f64; 18] = [0.0; 18]
+    let disp_noskull: [f64; 108] = [0.0; 108]
+    let rc_off: u32 = sim_blood_solve_biomech(0.0, 90.0, 0.35, 1.8, BIOMECH_PHYS_ALL ^ BIOMECH_PHYS_SKULL, mut metrics_noskull, mut disp_noskull)
+    assert rc_off == 1u32
+
+    // Skull OFF releases unconstrained gravity sag (> 2.1x displacement)
+    let ratio: f64 = metrics_noskull[4u64] / metrics_on[4u64]
+    assert ratio > 2.1 && ratio < 3.2
+    assert metrics_noskull[3u64] > metrics_on[3u64] * 2.1
+
+    // Dura OFF releases Falx barrier on left medial parietal node 2 (index 2 -> disp offset 6)
+    let metrics_nodura: [f64; 18] = [0.0; 18]
+    let disp_nodura: [f64; 108] = [0.0; 108]
+    let _ = sim_blood_solve_biomech(0.0, 90.0, 0.35, 1.8, BIOMECH_PHYS_ALL ^ BIOMECH_PHYS_DURA, mut metrics_nodura, mut disp_nodura)
+    assert disp_nodura[6u64] > disp_on[6u64]
+
+    // CSF OFF at 0% drainage produces massive unbuoyed gravity sag vs CSF ON
+    let metrics_csf_on: [f64; 18] = [0.0; 18]
+    let metrics_csf_off: [f64; 18] = [0.0; 18]
+    let disp_tmp: [f64; 108] = [0.0; 108]
+    let _ = sim_blood_solve_biomech(0.0, 0.0, 0.0, 1.8, BIOMECH_PHYS_ALL, mut metrics_csf_on, mut disp_tmp)
+    let _ = sim_blood_solve_biomech(0.0, 0.0, 0.0, 1.8, BIOMECH_PHYS_ALL ^ BIOMECH_PHYS_CSF, mut metrics_csf_off, mut disp_tmp)
+    assert metrics_csf_off[4u64] > metrics_csf_on[4u64] * 5.0
+}
+
+test "property: biomechanics solver preserves unit gravity, bounded telemetry, stiffness monotonicity, and skull vault containment" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pitch: f64 = t.pick(181u64).to_f64() - 90.0
+    let roll: f64 = t.pick(361u64).to_f64() - 180.0
+    let csf_drain: f64 = t.pick(51u64).to_f64() * 0.01
+    let stiff_lo: f64 = 0.8 + t.pick(16u64).to_f64() * 0.1
+    let stiff_hi: f64 = stiff_lo + (t.pick(15u64) + 1u64).to_f64() * 0.1
+
+    let g = biomech_gravity_vec(pitch, roll)
+    let g_norm: f64 = std.f64.sqrt(g.x * g.x + g.y * g.y + g.z * g.z)
+    assert approx_eq(g_norm, 1.0, 1e-12)
+
+    let lattice = build_biomech_lattice()
+    let disp: [f64; 108] = [0.0; 108]
+
+    let r_soft = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: pitch,
+            head_roll_deg: roll,
+            csf_drainage_fraction: CsfDrainageFraction(csf_drain),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(stiff_lo),
+            physics_mask: BIOMECH_PHYS_ALL,
+        },
+        mut disp,
+    )
+    let r_stiff = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: pitch,
+            head_roll_deg: roll,
+            csf_drainage_fraction: CsfDrainageFraction(csf_drain),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(stiff_hi),
+            physics_mask: BIOMECH_PHYS_ALL,
+        },
+        mut disp,
+    )
+    let r_noskull = solve_cranial_biomechanics_on(
+        lattice,
+        BiomechConfig {
+            head_pitch_deg: pitch,
+            head_roll_deg: roll,
+            csf_drainage_fraction: CsfDrainageFraction(csf_drain),
+            parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(stiff_lo),
+            physics_mask: BIOMECH_PHYS_ALL ^ BIOMECH_PHYS_SKULL,
+        },
+        mut disp,
+    )
+
+    // Bounded non-negative telemetry & percentages in [0, 100]
+    assert r_soft.mean_displacement_mm >= 0.0
+    assert r_soft.max_displacement_mm >= r_soft.mean_displacement_mm - 1e-12
+    assert r_soft.subfalcine_risk_pct >= 0.0 && r_soft.subfalcine_risk_pct <= 100.0
+    assert r_soft.uncal_risk_pct >= 0.0 && r_soft.uncal_risk_pct <= 100.0
+    assert r_soft.tonsillar_risk_pct >= 0.0 && r_soft.tonsillar_risk_pct <= 100.0
+    assert r_soft.vessel_occlusion_risk_pct >= 0.0 && r_soft.vessel_occlusion_risk_pct <= 100.0
+    assert r_soft.csf_cistern_effacement_pct >= 0.0 && r_soft.csf_cistern_effacement_pct <= 100.0
+    assert r_soft.monro_kellie_compliance_index >= 0.0 && r_soft.monro_kellie_compliance_index <= 100.0
+
+    // Stiffer parenchyma always deforms less than softer parenchyma
+    assert r_stiff.mean_displacement_mm <= r_soft.mean_displacement_mm + 1e-9
+
+    // Removing rigid cranial vault always increases mean displacement under gravity
+    assert r_noskull.mean_displacement_mm > r_soft.mean_displacement_mm
+}

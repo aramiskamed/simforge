@@ -1,0 +1,724 @@
+namespace sim_blood
+
+/// Ghost Physics mechanical enforcement bitmask flags (shared verbatim with `@simforge/sim-core-ts`).
+pub const BIOMECH_PHYS_SKULL: u32 = 0x01u32
+pub const BIOMECH_PHYS_DURA: u32 = 0x02u32
+pub const BIOMECH_PHYS_CSF: u32 = 0x04u32
+pub const BIOMECH_PHYS_VESSELS: u32 = 0x08u32
+pub const BIOMECH_PHYS_NERVES: u32 = 0x10u32
+pub const BIOMECH_PHYS_ALL: u32 = 0x1Fu32
+
+pub const BIOMECH_NODE_COUNT: u64 = 36u64
+pub const BIOMECH_PARENCHYMA_COUNT: u64 = 28u64
+pub const BIOMECH_ITERATIONS: u32 = 20u32
+pub const BIOMECH_EDGE_COUNT: u64 = 81u64
+
+pub const BIOMECH_SKULL_CX: f64 = 0.0
+pub const BIOMECH_SKULL_CY: f64 = 6.0
+pub const BIOMECH_SKULL_CZ: f64 = -16.0
+pub const BIOMECH_SKULL_RX: f64 = 73.5
+pub const BIOMECH_SKULL_RY: f64 = 76.5
+pub const BIOMECH_SKULL_RZ: f64 = 92.0
+pub const BIOMECH_SKULL_LIMIT: f64 = 0.985
+pub const BIOMECH_SKULL_COMPLIANCE: f64 = 0.02
+
+/// Refinement type enforcing physiological CSF drainage fraction in [0.0, 0.5].
+pub type CsfDrainageFraction = f64 where self >= 0.0 && self <= 0.5
+
+/// Refinement type enforcing brain parenchyma shear/elastic stiffness in [0.8, 4.0] kPa.
+pub type ParenchymaStiffnessKpa = f64 where self >= 0.8 && self <= 4.0
+
+/// 36-node anatomical biomechanical lattice node stored in compiler-derived
+/// Structure-of-Arrays (`BiomechNode.SoA`) for cache-friendly XPBD iteration.
+@derive(Copy, std.SoA)
+pub struct BiomechNode {
+    pub rx: f64,
+    pub ry: f64,
+    pub rz: f64,
+    pub inv_mass: f64,
+    pub region_code: u8,
+    pub is_supratentorial: u8,
+}
+
+/// Validated XPBD cranial biomechanics solve configuration.
+@derive(Copy)
+pub struct BiomechConfig {
+    pub head_pitch_deg: f64,
+    pub head_roll_deg: f64,
+    pub csf_drainage_fraction: CsfDrainageFraction,
+    pub parenchyma_stiffness_kpa: ParenchymaStiffnessKpa,
+    pub physics_mask: u32,
+}
+
+/// Deterministic clinical-engineering telemetry summary produced by the 20-iteration XPBD solver.
+pub struct BiomechSummary {
+    pub bulk_shift_x_mm: f64,
+    pub bulk_shift_y_mm: f64,
+    pub bulk_shift_z_mm: f64,
+    pub max_displacement_mm: f64,
+    pub mean_displacement_mm: f64,
+    pub midline_shift_mm: f64,
+    pub subfalcine_risk_pct: f64,
+    pub uncal_notch_clearance_mm: f64,
+    pub uncal_risk_pct: f64,
+    pub tonsillar_descent_mm: f64,
+    pub tonsillar_risk_pct: f64,
+    pub max_vascular_kink_deg: f64,
+    pub vessel_occlusion_risk_pct: f64,
+    pub most_strained_vessel_index: u32,
+    pub max_nerve_strain_pct: f64,
+    pub most_strained_nerve_index: u32,
+    pub csf_cistern_effacement_pct: f64,
+    pub monro_kellie_compliance_index: f64,
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn dist3_f64(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx: f64 = bx - ax
+    let dy: f64 = by - ay
+    let dz: f64 = bz - az
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Bilateral Tentorium Cerebelli oblique support plane `y_tent(x, z)` in Sim3D mm.
+pub fn biomech_tentorium_y(x: f64, z: f64) -> f64 {
+    -8.0 - 0.14 * std.f64.abs(x) + 0.18 * (z + 44.0)
+}
+
+/// Unit gravity vector in SimForge 3D mm from surgical head orientation `(head_pitch_deg, head_roll_deg)`.
+pub fn biomech_gravity_vec(head_pitch_deg: f64, head_roll_deg: f64) -> Vec3 {
+    let pr: f64 = head_pitch_deg * DEG_TO_RAD
+    let rr: f64 = head_roll_deg * DEG_TO_RAD
+    let cos_pr: f64 = std.f64.cos(pr)
+    Vec3 {
+        x: std.f64.sin(rr) * cos_pr,
+        y: -std.f64.sin(pr),
+        z: -std.f64.cos(rr) * cos_pr,
+    }
+}
+
+priv fn make_biomech_node(rx: f64, ry: f64, rz: f64, inv_mass: f64, region_code: u8) -> BiomechNode {
+    let yt: f64 = biomech_tentorium_y(rx, rz)
+    let supra: u8 = if ry > yt && region_code != 6u8 && region_code != 7u8 && region_code != 9u8 {
+        1u8
+    } else {
+        0u8
+    }
+    BiomechNode {
+        rx: rx,
+        ry: ry,
+        rz: rz,
+        inv_mass: inv_mass,
+        region_code: region_code,
+        is_supratentorial: supra,
+    }
+}
+
+/// Construct the canonical 36-node anatomical biomechanical lattice (`BiomechNode.SoA`),
+/// matching `BIOMECH_LATTICE_NODES` in `@simforge/sim-core-ts` verbatim.
+pub fn build_biomech_lattice() -> BiomechNode.SoA {
+    let soa = BiomechNode.SoA.with_capacity(BIOMECH_NODE_COUNT)
+    // 0..5: Left hemisphere cortical nodes (region 0)
+    soa.push(move make_biomech_node(-24.0, 26.0, 56.0, 1.0, 0u8))
+    soa.push(move make_biomech_node(-62.0, -6.0, -8.0, 1.0, 0u8))
+    soa.push(move make_biomech_node(-6.0, 56.0, -24.0, 1.0, 0u8))
+    soa.push(move make_biomech_node(-22.0, -15.0, -90.0, 1.0, 0u8))
+    soa.push(move make_biomech_node(-44.0, 52.0, -4.0, 1.0, 0u8))
+    soa.push(move make_biomech_node(-38.0, 6.0, 6.0, 1.0, 0u8))
+
+    // 6..11: Right hemisphere cortical nodes (region 1)
+    soa.push(move make_biomech_node(24.0, 26.0, 56.0, 1.0, 1u8))
+    soa.push(move make_biomech_node(62.0, -6.0, -8.0, 1.0, 1u8))
+    soa.push(move make_biomech_node(6.0, 56.0, -24.0, 1.0, 1u8))
+    soa.push(move make_biomech_node(22.0, -15.0, -90.0, 1.0, 1u8))
+    soa.push(move make_biomech_node(44.0, 52.0, -4.0, 1.0, 1u8))
+    soa.push(move make_biomech_node(38.0, 6.0, 6.0, 1.0, 1u8))
+
+    // 12..15: Midline Cingulate / Septum Pellucidum (region 2)
+    soa.push(move make_biomech_node(-2.5, 22.0, 18.0, 1.0, 2u8))
+    soa.push(move make_biomech_node(2.5, 22.0, 18.0, 1.0, 2u8))
+    soa.push(move make_biomech_node(0.0, 16.0, 2.0, 1.0, 2u8))
+    soa.push(move make_biomech_node(0.0, 14.0, -10.0, 1.0, 2u8))
+
+    // 16..17: Bilateral Medial Temporal Uncus (region 3 / 4)
+    soa.push(move make_biomech_node(-21.0, -12.0, -8.0, 1.0, 3u8))
+    soa.push(move make_biomech_node(21.0, -12.0, -8.0, 1.0, 4u8))
+
+    // 18..21: Deep Nuclei (region 5)
+    soa.push(move make_biomech_node(-12.0, 6.0, -16.0, 0.55, 5u8))
+    soa.push(move make_biomech_node(12.0, 6.0, -16.0, 0.55, 5u8))
+    soa.push(move make_biomech_node(-24.0, 4.0, 2.0, 0.55, 5u8))
+    soa.push(move make_biomech_node(24.0, 4.0, 2.0, 0.55, 5u8))
+
+    // 22..24: Brainstem (region 6)
+    soa.push(move make_biomech_node(0.0, -14.0, -18.0, 0.35, 6u8))
+    soa.push(move make_biomech_node(0.0, -28.0, -22.0, 0.35, 6u8))
+    soa.push(move make_biomech_node(0.0, -48.0, -32.0, 0.35, 6u8))
+
+    // 25..27: Cerebellum & Bilateral Tonsils (region 7)
+    soa.push(move make_biomech_node(0.0, -46.0, -54.0, 1.0, 7u8))
+    soa.push(move make_biomech_node(-9.0, -51.0, -44.0, 1.0, 7u8))
+    soa.push(move make_biomech_node(9.0, -51.0, -44.0, 1.0, 7u8))
+
+    // 28..31: Vascular Kinking Segments (region 8)
+    soa.push(move make_biomech_node(34.0, -7.0, 8.0, 0.75, 8u8))
+    soa.push(move make_biomech_node(3.0, 26.0, 20.0, 0.75, 8u8))
+    soa.push(move make_biomech_node(15.0, -13.0, -20.0, 0.75, 8u8))
+    soa.push(move make_biomech_node(14.0, 72.0, -10.0, 0.75, 8u8))
+
+    // 32..35: Cranial Nerve Strain Segments (region 9)
+    soa.push(move make_biomech_node(0.0, -13.0, 4.0, 0.45, 9u8))
+    soa.push(move make_biomech_node(8.0, -16.5, -6.0, 0.45, 9u8))
+    soa.push(move make_biomech_node(-8.0, -16.5, -6.0, 0.45, 9u8))
+    soa.push(move make_biomech_node(21.0, -34.0, -28.0, 0.45, 9u8))
+
+    soa
+}
+
+/// Deterministic 20-iteration XPBD Monro-Kellie Cranial Biomechanics Solver operating on
+/// a borrowed `BiomechNode.SoA` lattice. Writes 36x3 displacements into `out_displacements`
+/// if its length is at least 108.
+pub fn solve_cranial_biomechanics_on(
+    lattice: BiomechNode.SoA,
+    cfg: BiomechConfig,
+    mut out_displacements: [f64],
+) -> BiomechSummary {
+    let v = lattice.view_of()
+
+    let csf_drain: f64 = cfg.csf_drainage_fraction
+    let stiffness_kpa: f64 = cfg.parenchyma_stiffness_kpa
+    let mask: u32 = cfg.physics_mask
+
+    let has_skull: bool = (mask & BIOMECH_PHYS_SKULL) != 0u32
+    let has_dura: bool = (mask & BIOMECH_PHYS_DURA) != 0u32
+    let has_csf: bool = (mask & BIOMECH_PHYS_CSF) != 0u32
+    let has_vessels: bool = (mask & BIOMECH_PHYS_VESSELS) != 0u32
+    let has_nerves: bool = (mask & BIOMECH_PHYS_NERVES) != 0u32
+
+    let g = biomech_gravity_vec(cfg.head_pitch_deg, cfg.head_roll_deg)
+
+    let stiffness_factor: f64 = 1.8 / stiffness_kpa
+    let buoyancy_factor: f64 = if has_csf { 0.14 + 1.45 * csf_drain } else { 1.35 }
+    let vault_release_boost: f64 = if has_skull { 1.0 } else { 2.15 }
+    let g_step: f64 = 1.05 * stiffness_factor * buoyancy_factor * vault_release_boost
+    let k_rest_base: f64 = if has_skull { 0.085 } else { 0.065 }
+
+    // Stack-allocated working positions (zero heap allocations during 20 XPBD iterations)
+    let px: [f64; 36] = [0.0; 36]
+    let py: [f64; 36] = [0.0; 36]
+    let pz: [f64; 36] = [0.0; 36]
+    let i0: u64 = 0u64
+    while i0 < BIOMECH_NODE_COUNT {
+        px[i0] = v.rx[i0]
+        py[i0] = v.ry[i0]
+        pz[i0] = v.rz[i0]
+        i0 += 1u64
+    }
+
+    // Canonical 81 structural XPBD edges (matching RAW_EDGES in biomechanics.ts verbatim)
+    let edge_a: [u64; 81] = [
+        // Left intra-cortical (8)
+        0u64, 0u64, 4u64, 2u64, 1u64, 1u64, 1u64, 5u64,
+        // Right intra-cortical (8)
+        6u64, 6u64, 10u64, 8u64, 7u64, 7u64, 7u64, 11u64,
+        // Cortico-midline & callosal (12)
+        0u64, 4u64, 5u64, 2u64, 6u64, 10u64, 11u64, 8u64, 12u64, 12u64, 13u64, 14u64,
+        // Deep nuclei & cortico-subcortical (13)
+        5u64, 11u64, 20u64, 21u64, 18u64, 14u64, 14u64, 15u64, 15u64, 12u64, 13u64, 2u64, 8u64,
+        // Medial temporal uncus (8)
+        1u64, 5u64, 20u64, 18u64, 7u64, 11u64, 21u64, 19u64,
+        // Brainstem & cerebellum / tonsils (11)
+        18u64, 19u64, 22u64, 23u64, 23u64, 24u64, 24u64, 24u64, 25u64, 25u64, 26u64,
+        // Parenchymal-to-vessel (11)
+        7u64, 11u64, 21u64, 13u64, 12u64, 6u64, 17u64, 19u64, 22u64, 8u64, 10u64,
+        // Parenchymal-to-nerve (10)
+        14u64, 20u64, 21u64, 17u64, 22u64, 16u64, 22u64, 23u64, 27u64, 25u64,
+    ]
+    let edge_b: [u64; 81] = [
+        // Left intra-cortical (8)
+        4u64, 5u64, 2u64, 3u64, 5u64, 3u64, 4u64, 2u64,
+        // Right intra-cortical (8)
+        10u64, 11u64, 8u64, 9u64, 11u64, 9u64, 10u64, 8u64,
+        // Cortico-midline & callosal (12)
+        12u64, 12u64, 14u64, 15u64, 13u64, 13u64, 14u64, 15u64, 13u64, 14u64, 14u64, 15u64,
+        // Deep nuclei & cortico-subcortical (13)
+        20u64, 21u64, 18u64, 19u64, 19u64, 18u64, 19u64, 18u64, 19u64, 20u64, 21u64, 18u64, 19u64,
+        // Medial temporal uncus (8)
+        16u64, 16u64, 16u64, 16u64, 17u64, 17u64, 17u64, 17u64,
+        // Brainstem & cerebellum / tonsils (11)
+        22u64, 22u64, 23u64, 24u64, 25u64, 25u64, 26u64, 27u64, 26u64, 27u64, 27u64,
+        // Parenchymal-to-vessel (11)
+        28u64, 28u64, 28u64, 29u64, 29u64, 29u64, 30u64, 30u64, 30u64, 31u64, 31u64,
+        // Parenchymal-to-nerve (10)
+        32u64, 32u64, 32u64, 33u64, 33u64, 34u64, 34u64, 35u64, 35u64, 35u64,
+    ]
+    let edge_comp: [f64; 81] = [
+        // Left intra-cortical (8)
+        0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08,
+        // Right intra-cortical (8)
+        0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08,
+        // Cortico-midline & callosal (12)
+        0.14, 0.14, 0.14, 0.14, 0.14, 0.14, 0.14, 0.14, 0.06, 0.06, 0.06, 0.06,
+        // Deep nuclei & cortico-subcortical (13)
+        0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10,
+        // Medial temporal uncus (8)
+        0.09, 0.09, 0.09, 0.09, 0.09, 0.09, 0.09, 0.09,
+        // Brainstem & cerebellum / tonsils (11)
+        0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07,
+        // Parenchymal-to-vessel (11)
+        0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12,
+        // Parenchymal-to-nerve (10)
+        0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15,
+    ]
+    let edge_rest_len: [f64; 81] = [0.0; 81]
+    let e_init: u64 = 0u64
+    while e_init < BIOMECH_EDGE_COUNT {
+        let a: u64 = edge_a[e_init]
+        let b: u64 = edge_b[e_init]
+        edge_rest_len[e_init] = dist3_f64(v.rx[a], v.ry[a], v.rz[a], v.rx[b], v.ry[b], v.rz[b])
+        e_init += 1u64
+    }
+
+    // Fixed vascular roots & rest lengths (nodes 28..31)
+    let v_root_x: [f64; 4] = [11.0, 0.0, 0.0, 0.0]
+    let v_root_y: [f64; 4] = [-12.0, 15.0, -14.0, 77.0]
+    let v_root_z: [f64; 4] = [4.0, 28.0, -16.0, -14.0]
+    let v_comp: [f64; 4] = [0.18, 0.16, 0.18, 0.14]
+    let v_rest_len: [f64; 4] = [0.0; 4]
+    let vi0: u64 = 0u64
+    while vi0 < 4u64 {
+        let ni: u64 = 28u64 + vi0
+        v_rest_len[vi0] = dist3_f64(v.rx[ni], v.ry[ni], v.rz[ni], v_root_x[vi0], v_root_y[vi0], v_root_z[vi0])
+        vi0 += 1u64
+    }
+
+    // Fixed cranial nerve foraminal anchors & rest lengths (nodes 32..35)
+    let n_root_ax: [f64; 4] = [-14.0, 3.5, -3.5, 12.0]
+    let n_root_ay: [f64; 4] = [-16.0, -15.5, -15.5, -34.0]
+    let n_root_az: [f64; 4] = [26.0, -14.0, -14.0, -30.0]
+    let n_root_bx: [f64; 4] = [14.0, 12.0, -12.0, 31.0]
+    let n_root_by: [f64; 4] = [-16.0, -18.0, -18.0, -34.0]
+    let n_root_bz: [f64; 4] = [26.0, 6.0, 6.0, -24.0]
+    let n_comp: [f64; 4] = [0.15, 0.16, 0.16, 0.15]
+    let n_rest_len_a: [f64; 4] = [0.0; 4]
+    let n_rest_len_b: [f64; 4] = [0.0; 4]
+    let ni0: u64 = 0u64
+    while ni0 < 4u64 {
+        let ni: u64 = 32u64 + ni0
+        n_rest_len_a[ni0] = dist3_f64(v.rx[ni], v.ry[ni], v.rz[ni], n_root_ax[ni0], n_root_ay[ni0], n_root_az[ni0])
+        n_rest_len_b[ni0] = dist3_f64(v.rx[ni], v.ry[ni], v.rz[ni], n_root_bx[ni0], n_root_by[ni0], n_root_bz[ni0])
+        ni0 += 1u64
+    }
+
+    let skull_contact_accum: f64 = 0.0
+    let dural_contact_accum: f64 = 0.0
+
+    let iter: u32 = 0u32
+    while iter < BIOMECH_ITERATIONS {
+        // 1. Gravity integration + soft arachnoid trabecular rest-tethering
+        let i: u64 = 0u64
+        while i < BIOMECH_NODE_COUNT {
+            let w: f64 = v.inv_mass[i]
+            let reg: u8 = v.region_code[i]
+            let k_mul: f64 = if reg == 6u8 { 1.6 } else if reg == 5u8 { 1.2 } else { 1.0 }
+            let k_rest: f64 = k_rest_base * k_mul
+
+            let nx: f64 = px[i] + w * g_step * g.x
+            let ny: f64 = py[i] + w * g_step * g.y
+            let nz: f64 = pz[i] + w * g_step * g.z
+
+            px[i] = nx + (v.rx[i] - nx) * k_rest
+            py[i] = ny + (v.ry[i] - ny) * k_rest
+            pz[i] = nz + (v.rz[i] - nz) * k_rest
+            i += 1u64
+        }
+
+        // 2. Structural parenchymal XPBD distance constraints
+        let e: u64 = 0u64
+        while e < BIOMECH_EDGE_COUNT {
+            let a: u64 = edge_a[e]
+            let b: u64 = edge_b[e]
+            let dx: f64 = px[b] - px[a]
+            let dy: f64 = py[b] - py[a]
+            let dz: f64 = pz[b] - pz[a]
+            let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if d > 1e-9 {
+                let wa: f64 = v.inv_mass[a]
+                let wb: f64 = v.inv_mass[b]
+                let w_sum: f64 = wa + wb
+                if w_sum > 1e-9 {
+                    let c: f64 = d - edge_rest_len[e]
+                    let lam: f64 = -c / (w_sum + edge_comp[e])
+                    let corr: f64 = lam / d
+                    px[a] = px[a] - wa * corr * dx
+                    py[a] = py[a] - wa * corr * dy
+                    pz[a] = pz[a] - wa * corr * dz
+                    px[b] = px[b] + wb * corr * dx
+                    py[b] = py[b] + wb * corr * dy
+                    pz[b] = pz[b] + wb * corr * dz
+                }
+            }
+            e += 1u64
+        }
+
+        // 3. Vascular elastic tethering springs (nodes 28..31)
+        if has_vessels {
+            let vi: u64 = 0u64
+            while vi < 4u64 {
+                let ni: u64 = 28u64 + vi
+                let dx: f64 = px[ni] - v_root_x[vi]
+                let dy: f64 = py[ni] - v_root_y[vi]
+                let dz: f64 = pz[ni] - v_root_z[vi]
+                let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                if d > 1e-9 {
+                    let c_raw: f64 = d - v_rest_len[vi]
+                    let c: f64 = if c_raw > 0.0 { c_raw } else { c_raw * 0.25 }
+                    let w: f64 = v.inv_mass[ni]
+                    let lam: f64 = -c / (w + v_comp[vi])
+                    let corr: f64 = lam / d
+                    px[ni] = px[ni] + w * corr * dx
+                    py[ni] = py[ni] + w * corr * dy
+                    pz[ni] = pz[ni] + w * corr * dz
+                }
+                vi += 1u64
+            }
+        }
+
+        // 4. Cranial nerve foraminal tethering springs (nodes 32..35)
+        if has_nerves {
+            let ni_idx: u64 = 0u64
+            while ni_idx < 4u64 {
+                let ni: u64 = 32u64 + ni_idx
+                let w: f64 = v.inv_mass[ni]
+                let comp: f64 = n_comp[ni_idx]
+
+                let dxa: f64 = px[ni] - n_root_ax[ni_idx]
+                let dya: f64 = py[ni] - n_root_ay[ni_idx]
+                let dza: f64 = pz[ni] - n_root_az[ni_idx]
+                let da: f64 = std.f64.sqrt(dxa * dxa + dya * dya + dza * dza)
+                if da > 1e-9 {
+                    let ca: f64 = da - n_rest_len_a[ni_idx]
+                    let lama: f64 = -ca / (w + comp)
+                    let corra: f64 = lama / da
+                    px[ni] = px[ni] + w * corra * dxa
+                    py[ni] = py[ni] + w * corra * dya
+                    pz[ni] = pz[ni] + w * corra * dza
+                }
+
+                let dxb: f64 = px[ni] - n_root_bx[ni_idx]
+                let dyb: f64 = py[ni] - n_root_by[ni_idx]
+                let dzb: f64 = pz[ni] - n_root_bz[ni_idx]
+                let db: f64 = std.f64.sqrt(dxb * dxb + dyb * dyb + dzb * dzb)
+                if db > 1e-9 {
+                    let cb: f64 = db - n_rest_len_b[ni_idx]
+                    let lamb: f64 = -cb / (w + comp)
+                    let corrb: f64 = lamb / db
+                    px[ni] = px[ni] + w * corrb * dxb
+                    py[ni] = py[ni] + w * corrb * dyb
+                    pz[ni] = pz[ni] + w * corrb * dzb
+                }
+                ni_idx += 1u64
+            }
+        }
+
+        // 5. Rigid Dural Partitions: Falx Cerebri & Bilateral Tentorium Cerebelli
+        if has_dura {
+            let di: u64 = 0u64
+            while di < BIOMECH_NODE_COUNT {
+                // Falx Cerebri at x = 0 for y > 26 and z in [-96, 60]
+                if py[di] > 26.0 && pz[di] >= -96.0 && pz[di] <= 60.0 {
+                    if v.rx[di] < -2.0 && px[di] > -1.0 {
+                        let pen: f64 = px[di] - (-1.0)
+                        px[di] = -1.0 + pen * 0.04
+                        dural_contact_accum += pen
+                    } else if v.rx[di] > 2.0 && px[di] < 1.0 {
+                        let pen: f64 = 1.0 - px[di]
+                        px[di] = 1.0 - pen * 0.04
+                        dural_contact_accum += pen
+                    }
+                }
+
+                // Bilateral Tentorium Cerebelli oblique plane (z < -12, |x| > 13.5)
+                if pz[di] < -12.0 && std.f64.abs(px[di]) > 13.5 {
+                    let yt: f64 = biomech_tentorium_y(px[di], pz[di])
+                    if v.is_supratentorial[di] == 1u8 {
+                        if py[di] < yt + 1.0 {
+                            let pen: f64 = (yt + 1.0) - py[di]
+                            py[di] = (yt + 1.0) - pen * 0.04
+                            dural_contact_accum += pen
+                        }
+                    } else if v.region_code[di] == 7u8 {
+                        if py[di] > yt - 1.0 {
+                            let pen: f64 = py[di] - (yt - 1.0)
+                            py[di] = (yt - 1.0) + pen * 0.04
+                            dural_contact_accum += pen
+                        }
+                    }
+                }
+                di += 1u64
+            }
+
+            // Medial tentorial incisura funneling of temporal uncus nodes (16, 17)
+            let uncus_drop_l: f64 = v.ry[16u64] - py[16u64]
+            if uncus_drop_l > 0.3 {
+                px[16u64] = px[16u64] + 0.06 * uncus_drop_l
+            }
+            let uncus_drop_r: f64 = v.ry[17u64] - py[17u64]
+            if uncus_drop_r > 0.3 {
+                px[17u64] = px[17u64] - 0.06 * uncus_drop_r
+            }
+        }
+
+        // 6. Rigid Skull Inner Vault Ellipsoid Projection (Monro-Kellie containment)
+        if has_skull {
+            let si: u64 = 0u64
+            while si < BIOMECH_NODE_COUNT {
+                let nx: f64 = (px[si] - BIOMECH_SKULL_CX) / BIOMECH_SKULL_RX
+                let ny: f64 = (py[si] - BIOMECH_SKULL_CY) / BIOMECH_SKULL_RY
+                let nz: f64 = (pz[si] - BIOMECH_SKULL_CZ) / BIOMECH_SKULL_RZ
+                let r_norm: f64 = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+                if r_norm > BIOMECH_SKULL_LIMIT {
+                    let excess: f64 = r_norm - BIOMECH_SKULL_LIMIT
+                    let target_r: f64 = BIOMECH_SKULL_LIMIT + excess * BIOMECH_SKULL_COMPLIANCE
+                    let scale: f64 = target_r / r_norm
+                    px[si] = BIOMECH_SKULL_CX + nx * scale * BIOMECH_SKULL_RX
+                    py[si] = BIOMECH_SKULL_CY + ny * scale * BIOMECH_SKULL_RY
+                    pz[si] = BIOMECH_SKULL_CZ + nz * scale * BIOMECH_SKULL_RZ
+                    skull_contact_accum += excess * 78.0
+                }
+                si += 1u64
+            }
+        }
+
+        iter += 1u32
+    }
+
+    // ── Deterministic Clinical-Engineering Telemetry ────────────────────────────
+
+    let write_disp: bool = out_displacements.len() >= BIOMECH_NODE_COUNT * 3u64
+    let sum_dx: f64 = 0.0
+    let sum_dy: f64 = 0.0
+    let sum_dz: f64 = 0.0
+    let sum_disp_mag: f64 = 0.0
+    let max_disp: f64 = 0.0
+
+    let m: u64 = 0u64
+    while m < BIOMECH_NODE_COUNT {
+        let dx: f64 = px[m] - v.rx[m]
+        let dy: f64 = py[m] - v.ry[m]
+        let dz: f64 = pz[m] - v.rz[m]
+        let mag: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        if write_disp {
+            let off: u64 = m * 3u64
+            out_displacements[off] = dx
+            out_displacements[off + 1u64] = dy
+            out_displacements[off + 2u64] = dz
+        }
+        if mag > max_disp {
+            max_disp = mag
+        }
+        if m < BIOMECH_PARENCHYMA_COUNT {
+            sum_dx += dx
+            sum_dy += dy
+            sum_dz += dz
+            sum_disp_mag += mag
+        }
+        m += 1u64
+    }
+
+    let parench_f: f64 = BIOMECH_PARENCHYMA_COUNT.to_f64()
+    let bulk_x: f64 = sum_dx / parench_f
+    let bulk_y: f64 = sum_dy / parench_f
+    let bulk_z: f64 = sum_dz / parench_f
+    let mean_disp: f64 = sum_disp_mag / parench_f
+
+    // Subfalcine Midline Shift (nodes 12..15)
+    let midline_shift: f64 = 0.0
+    let mi: u64 = 12u64
+    while mi <= 15u64 {
+        let s: f64 = std.f64.abs(px[mi] - v.rx[mi])
+        if s > midline_shift {
+            midline_shift = s
+        }
+        mi += 1u64
+    }
+    let subfalcine_risk: f64 = clamp_f64(midline_shift * 10.0, 0.0, 100.0)
+
+    // Uncal / Transtentorial Notch Clearance
+    let d_l_notch: f64 = dist3_f64(px[16u64], py[16u64], pz[16u64], -11.0, -15.0, -14.0) - 5.0
+    let d_l_mb: f64 = dist3_f64(px[16u64], py[16u64], pz[16u64], px[22u64] - 11.0, py[22u64] - 1.0, pz[22u64] + 4.0) - 5.0
+    let d_r_notch: f64 = dist3_f64(px[17u64], py[17u64], pz[17u64], 11.0, -15.0, -14.0) - 5.0
+    let d_r_mb: f64 = dist3_f64(px[17u64], py[17u64], pz[17u64], px[22u64] + 11.0, py[22u64] - 1.0, pz[22u64] + 4.0) - 5.0
+
+    let min_uncal: f64 = d_l_notch
+    if d_l_mb < min_uncal {
+        min_uncal = d_l_mb
+    }
+    if d_r_notch < min_uncal {
+        min_uncal = d_r_notch
+    }
+    if d_r_mb < min_uncal {
+        min_uncal = d_r_mb
+    }
+    let uncal_clearance: f64 = if min_uncal > 0.0 { min_uncal } else { 0.0 }
+    let uncal_risk: f64 = clamp_f64(((7.0 - uncal_clearance) / 5.5) * 100.0, 0.0, 100.0)
+
+    // Foramen Magnum Tonsillar Descent (nodes 26, 27)
+    let descent_l: f64 = v.ry[26u64] - py[26u64]
+    let descent_r: f64 = v.ry[27u64] - py[27u64]
+    let raw_descent: f64 = if descent_l > descent_r { descent_l } else { descent_r }
+    let tonsillar_descent: f64 = if raw_descent > 0.0 { raw_descent } else { 0.0 }
+    let tonsillar_risk: f64 = clamp_f64((tonsillar_descent / 9.0) * 100.0, 0.0, 100.0)
+
+    // Vascular Kinking (nodes 28..31)
+    let max_kink_deg: f64 = 0.0
+    let worst_vessel: u32 = 0u32
+    let kv: u64 = 0u64
+    while kv < 4u64 {
+        let ni: u64 = 28u64 + kv
+        let v0x: f64 = v.rx[ni] - v_root_x[kv]
+        let v0y: f64 = v.ry[ni] - v_root_y[kv]
+        let v0z: f64 = v.rz[ni] - v_root_z[kv]
+        let v1x: f64 = px[ni] - v_root_x[kv]
+        let v1y: f64 = py[ni] - v_root_y[kv]
+        let v1z: f64 = pz[ni] - v_root_z[kv]
+        let len0: f64 = std.f64.sqrt(v0x * v0x + v0y * v0y + v0z * v0z)
+        let len1: f64 = std.f64.sqrt(v1x * v1x + v1y * v1y + v1z * v1z)
+        let kink_deg: f64 = if len0 > 1e-9 && len1 > 1e-9 {
+            let cos_a: f64 = clamp_f64((v0x * v1x + v0y * v1y + v0z * v1z) / (len0 * len1), -1.0, 1.0)
+            std.f64.acos(cos_a) * RAD_TO_DEG
+        } else {
+            0.0
+        }
+        if kink_deg > max_kink_deg {
+            max_kink_deg = kink_deg
+            worst_vessel = kv.to_u32()
+        }
+        kv += 1u64
+    }
+    let vessel_risk: f64 = clamp_f64((max_kink_deg / 45.0) * 100.0, 0.0, 100.0)
+
+    // Cranial Nerve Strain (nodes 32..35)
+    let max_nerve_strain: f64 = 0.0
+    let worst_nerve: u32 = 0u32
+
+    // 0: CN II Optic Chiasm (node 32)
+    let l0_cn2: f64 = n_rest_len_a[0u64] + n_rest_len_b[0u64]
+    let l1_cn2: f64 = dist3_f64(px[32u64], py[32u64], pz[32u64], -14.0, -16.0, 26.0)
+        + dist3_f64(px[32u64], py[32u64], pz[32u64], 14.0, -16.0, 26.0)
+    let strain_cn2: f64 = (std.f64.abs(l1_cn2 - l0_cn2) / l0_cn2) * 100.0
+    if strain_cn2 > max_nerve_strain {
+        max_nerve_strain = strain_cn2
+        worst_nerve = 0u32
+    }
+
+    // 1: CN III Right Oculomotor (node 33)
+    let l0_cn3r: f64 = n_rest_len_a[1u64] + n_rest_len_b[1u64]
+    let l1_cn3r: f64 = dist3_f64(px[33u64], py[33u64], pz[33u64], px[22u64] + 3.5, py[22u64] - 1.5, pz[22u64] + 4.0)
+        + dist3_f64(px[33u64], py[33u64], pz[33u64], 12.0, -18.0, 6.0)
+    let rest_u_cn3r: f64 = dist3_f64(v.rx[17u64], v.ry[17u64], v.rz[17u64], v.rx[33u64], v.ry[33u64], v.rz[33u64])
+    let cur_u_cn3r: f64 = dist3_f64(px[17u64], py[17u64], pz[17u64], px[33u64], py[33u64], pz[33u64])
+    let impinge_r: f64 = if cur_u_cn3r < rest_u_cn3r {
+        ((rest_u_cn3r - cur_u_cn3r) / rest_u_cn3r) * 28.0
+    } else {
+        0.0
+    }
+    let strain_cn3r: f64 = (std.f64.abs(l1_cn3r - l0_cn3r) / l0_cn3r) * 100.0 + impinge_r
+    if strain_cn3r > max_nerve_strain {
+        max_nerve_strain = strain_cn3r
+        worst_nerve = 1u32
+    }
+
+    // 2: CN III Left Oculomotor (node 34)
+    let l0_cn3l: f64 = n_rest_len_a[2u64] + n_rest_len_b[2u64]
+    let l1_cn3l: f64 = dist3_f64(px[34u64], py[34u64], pz[34u64], px[22u64] - 3.5, py[22u64] - 1.5, pz[22u64] + 4.0)
+        + dist3_f64(px[34u64], py[34u64], pz[34u64], -12.0, -18.0, 6.0)
+    let rest_u_cn3l: f64 = dist3_f64(v.rx[16u64], v.ry[16u64], v.rz[16u64], v.rx[34u64], v.ry[34u64], v.rz[34u64])
+    let cur_u_cn3l: f64 = dist3_f64(px[16u64], py[16u64], pz[16u64], px[34u64], py[34u64], pz[34u64])
+    let impinge_l: f64 = if cur_u_cn3l < rest_u_cn3l {
+        ((rest_u_cn3l - cur_u_cn3l) / rest_u_cn3l) * 28.0
+    } else {
+        0.0
+    }
+    let strain_cn3l: f64 = (std.f64.abs(l1_cn3l - l0_cn3l) / l0_cn3l) * 100.0 + impinge_l
+    if strain_cn3l > max_nerve_strain {
+        max_nerve_strain = strain_cn3l
+        worst_nerve = 2u32
+    }
+
+    // 3: CN VII/VIII CPA Complex (node 35)
+    let l0_cn78: f64 = n_rest_len_a[3u64] + n_rest_len_b[3u64]
+    let l1_cn78: f64 = dist3_f64(px[35u64], py[35u64], pz[35u64], px[23u64] + 12.0, py[23u64] - 6.0, pz[23u64] - 8.0)
+        + dist3_f64(px[35u64], py[35u64], pz[35u64], 31.0, -34.0, -24.0)
+    let strain_cn78: f64 = (std.f64.abs(l1_cn78 - l0_cn78) / l0_cn78) * 100.0
+    if strain_cn78 > max_nerve_strain {
+        max_nerve_strain = strain_cn78
+        worst_nerve = 3u32
+    }
+
+    // CSF Cistern Effacement & Monro-Kellie Compliance Index
+    let iter_f: f64 = BIOMECH_ITERATIONS.to_f64()
+    let avg_skull_contact: f64 = skull_contact_accum / iter_f
+    let avg_dural_contact: f64 = dural_contact_accum / iter_f
+    let uncal_cistern_ratio: f64 = clamp_f64((7.042 - uncal_clearance) / 7.042, 0.0, 1.0)
+    let tonsillar_cistern_ratio: f64 = clamp_f64(tonsillar_descent / 9.0, 0.0, 1.0)
+
+    let drain_term: f64 = if has_csf { (csf_drain / 0.5) * 58.0 } else { 85.0 }
+    let vault_comp_term: f64 = clamp_f64(
+        avg_skull_contact * 3.5
+            + avg_dural_contact * 2.5
+            + uncal_cistern_ratio * 22.0
+            + tonsillar_cistern_ratio * 14.0,
+        0.0,
+        42.0,
+    )
+    let effacement_pct: f64 = clamp_f64(drain_term + vault_comp_term, 0.0, 100.0)
+
+    let herniation_load: f64 = 0.35 * subfalcine_risk + 0.35 * uncal_risk + 0.30 * tonsillar_risk
+    let skull_penalty: f64 = if has_skull { clamp_f64(avg_skull_contact * 4.0, 0.0, 25.0) } else { 0.0 }
+    let compliance_index: f64 = clamp_f64(
+        100.0 - 0.55 * effacement_pct - 0.40 * herniation_load - skull_penalty,
+        0.0,
+        100.0,
+    )
+
+    BiomechSummary {
+        bulk_shift_x_mm: bulk_x,
+        bulk_shift_y_mm: bulk_y,
+        bulk_shift_z_mm: bulk_z,
+        max_displacement_mm: max_disp,
+        mean_displacement_mm: mean_disp,
+        midline_shift_mm: midline_shift,
+        subfalcine_risk_pct: subfalcine_risk,
+        uncal_notch_clearance_mm: uncal_clearance,
+        uncal_risk_pct: uncal_risk,
+        tonsillar_descent_mm: tonsillar_descent,
+        tonsillar_risk_pct: tonsillar_risk,
+        max_vascular_kink_deg: max_kink_deg,
+        vessel_occlusion_risk_pct: vessel_risk,
+        most_strained_vessel_index: worst_vessel,
+        max_nerve_strain_pct: max_nerve_strain,
+        most_strained_nerve_index: worst_nerve,
+        csf_cistern_effacement_pct: effacement_pct,
+        monro_kellie_compliance_index: compliance_index,
+    }
+}
+
+/// Convenience wrapper that constructs the canonical 36-node `BiomechNode.SoA` lattice
+/// and runs the 20-iteration XPBD Monro-Kellie solver.
+pub fn solve_cranial_biomechanics(
+    cfg: BiomechConfig,
+    mut out_displacements: [f64],
+) -> BiomechSummary {
+    let lattice = build_biomech_lattice()
+    solve_cranial_biomechanics_on(lattice, cfg, mut out_displacements)
+}

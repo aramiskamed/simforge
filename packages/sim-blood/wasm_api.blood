@@ -220,6 +220,93 @@ pub fn sim_blood_eval_mni_hybrid(
     summary.collision_count
 }
 
+/// Write a `BiomechSummary` into a caller-provided flat `[f64]` output slice (len >= 16):
+///   [0]  bulk_shift_x_mm
+///   [1]  bulk_shift_y_mm
+///   [2]  bulk_shift_z_mm
+///   [3]  max_displacement_mm
+///   [4]  mean_displacement_mm
+///   [5]  midline_shift_mm
+///   [6]  subfalcine_risk_pct
+///   [7]  uncal_notch_clearance_mm
+///   [8]  uncal_risk_pct
+///   [9]  tonsillar_descent_mm
+///   [10] tonsillar_risk_pct
+///   [11] max_vascular_kink_deg
+///   [12] vessel_occlusion_risk_pct
+///   [13] max_nerve_strain_pct
+///   [14] csf_cistern_effacement_pct
+///   [15] monro_kellie_compliance_index
+/// Optional extended slots (if `out_metrics.len() >= 18`):
+///   [16] most_strained_vessel_index (0=MCA M1/M2, 1=ACA A2, 2=PCA P2, 3=Bridging Vein)
+///   [17] most_strained_nerve_index  (0=CN II, 1=CN III R, 2=CN III L, 3=CN VII/VIII)
+priv fn write_biomech_metrics_out(summary: BiomechSummary, mut out_metrics: [f64]) {
+    if out_metrics.len() >= 16u64 {
+        out_metrics[0u64] = summary.bulk_shift_x_mm
+        out_metrics[1u64] = summary.bulk_shift_y_mm
+        out_metrics[2u64] = summary.bulk_shift_z_mm
+        out_metrics[3u64] = summary.max_displacement_mm
+        out_metrics[4u64] = summary.mean_displacement_mm
+        out_metrics[5u64] = summary.midline_shift_mm
+        out_metrics[6u64] = summary.subfalcine_risk_pct
+        out_metrics[7u64] = summary.uncal_notch_clearance_mm
+        out_metrics[8u64] = summary.uncal_risk_pct
+        out_metrics[9u64] = summary.tonsillar_descent_mm
+        out_metrics[10u64] = summary.tonsillar_risk_pct
+        out_metrics[11u64] = summary.max_vascular_kink_deg
+        out_metrics[12u64] = summary.vessel_occlusion_risk_pct
+        out_metrics[13u64] = summary.max_nerve_strain_pct
+        out_metrics[14u64] = summary.csf_cistern_effacement_pct
+        out_metrics[15u64] = summary.monro_kellie_compliance_index
+        if out_metrics.len() >= 18u64 {
+            out_metrics[16u64] = summary.most_strained_vessel_index.to_f64()
+            out_metrics[17u64] = summary.most_strained_nerve_index.to_f64()
+        }
+    }
+}
+
+/// WebAssembly / C-ABI export: Stage 3 deterministic 20-iteration XPBD Monro-Kellie
+/// Cranial Biomechanics Engine across the canonical 36-node anatomical lattice.
+/// Writes 16 scalar telemetry metrics (plus optional indices at [16..18]) into `out_metrics`
+/// and 36x3 displacement vectors into `out_displacements[0..108]`. Returns `1u32` on success.
+@export("sim_blood_solve_biomech")
+pub fn sim_blood_solve_biomech(
+    head_pitch_deg: f64,
+    head_roll_deg: f64,
+    csf_drainage_fraction: f64,
+    parenchyma_stiffness_kpa: f64,
+    physics_mask: u32,
+    mut out_metrics: [f64],
+    mut out_displacements: [f64],
+) -> u32 {
+    let clamped_csf: f64 = if csf_drainage_fraction < 0.0 {
+        0.0
+    } else if csf_drainage_fraction > 0.5 {
+        0.5
+    } else {
+        csf_drainage_fraction
+    }
+    let clamped_stiff: f64 = if parenchyma_stiffness_kpa < 0.8 {
+        0.8
+    } else if parenchyma_stiffness_kpa > 4.0 {
+        4.0
+    } else {
+        parenchyma_stiffness_kpa
+    }
+
+    let cfg = BiomechConfig {
+        head_pitch_deg: head_pitch_deg,
+        head_roll_deg: head_roll_deg,
+        csf_drainage_fraction: CsfDrainageFraction(clamped_csf),
+        parenchyma_stiffness_kpa: ParenchymaStiffnessKpa(clamped_stiff),
+        physics_mask: physics_mask,
+    }
+
+    let summary = solve_cranial_biomechanics(cfg, mut out_displacements)
+    write_biomech_metrics_out(summary, mut out_metrics)
+    1u32
+}
+
 /// Keep-alive entry root for `blood build sim_blood.wasm_root --emit cdylib --target wasm32-unknown-unknown`.
 @export("sim_blood_wasm_root")
 pub fn wasm_root(flag: u32) -> u32 {
@@ -236,6 +323,9 @@ pub fn wasm_root(flag: u32) -> u32 {
             0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.5, 1.0, 42u32, MNI_LAYER_ALL,
             empty_grid, empty_meta, empty_geom, empty_cat, mut buf,
         )
+        let bio_metrics: [f64; 18] = [0.0; 18]
+        let bio_disp: [f64; 108] = [0.0; 108]
+        let _ = sim_blood_solve_biomech(0.0, 0.0, 0.35, 1.8, BIOMECH_PHYS_ALL, mut bio_metrics, mut bio_disp)
     }
     0x5349_4d46u32
 }

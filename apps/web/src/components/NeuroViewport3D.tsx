@@ -13,6 +13,7 @@ import * as THREE from "three";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import type {
   AvoidanceStructure,
+  BiomechResult,
   MonteCarloResult,
   StructureCategory,
   SyntheticPhantom,
@@ -24,6 +25,7 @@ import {
   DEFAULT_CLIPPING_CONFIG,
   MniAnatomyAtlasMesh,
   type AnatomyConfig,
+  type AnatomyLayerVisibility,
   type MniAnatomyLayerVisibility,
   type MniClippingConfig,
 } from "@/components/MniAnatomyAtlasMesh";
@@ -33,6 +35,7 @@ export {
   DEFAULT_ANATOMY_LAYERS,
   DEFAULT_CLIPPING_CONFIG,
   type AnatomyConfig,
+  type AnatomyLayerVisibility,
   type MniAnatomyLayerVisibility,
   type MniClippingConfig,
 };
@@ -58,6 +61,10 @@ export interface NeuroViewport3DProps {
   brainShiftVector?: Vec3;
   brainShiftMeanMm?: number;
   anatomyConfig?: AnatomyConfig;
+  biomechResult?: BiomechResult | null;
+  biomechPhysicsMask?: number;
+  showShiftVectors?: boolean;
+  showGhostAura?: boolean;
 }
 
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
@@ -665,6 +672,213 @@ function MonteCarloCloud({
   );
 }
 
+const BIOMECH_VECTOR_SCALE = 2.2;
+const GRAVITY_ARROW_ORIGIN: Vec3 = [-78, 62, 34];
+const COLOR_EMERALD = new THREE.Color("#10b981");
+const COLOR_AMBER = new THREE.Color("#f59e0b");
+const COLOR_ROSE = new THREE.Color("#f43f5e");
+
+function BiomechOverlay3D({
+  biomechResult,
+}: {
+  biomechResult: BiomechResult;
+}) {
+  const nodeCount = Math.floor(biomechResult.nodeRestPositions.length / 3);
+
+  const lineGeometry = useMemo(() => new THREE.BufferGeometry(), []);
+  const lineMaterial = useMemo(
+    () =>
+      new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
+      }),
+    [],
+  );
+
+  const tipGeometry = useMemo(() => new THREE.SphereGeometry(1.55, 12, 10), []);
+  const tipMaterial = useMemo(
+    () =>
+      new THREE.MeshBasicMaterial({
+        color: "#ffffff",
+        transparent: true,
+        opacity: 0.95,
+      }),
+    [],
+  );
+  const tipMeshRef = useRef<THREE.InstancedMesh | null>(null);
+
+  useEffect(() => {
+    const positions = new Float32Array(nodeCount * 2 * 3);
+    const colors = new Float32Array(nodeCount * 2 * 3);
+    const dummy = new THREE.Object3D();
+
+    const rest = biomechResult.nodeRestPositions;
+    const disp = biomechResult.nodeDisplacements;
+
+    for (let i = 0; i < nodeCount; i++) {
+      const o = i * 3;
+      const rx = rest[o] ?? 0;
+      const ry = rest[o + 1] ?? 0;
+      const rz = rest[o + 2] ?? 0;
+      const dx = disp[o] ?? 0;
+      const dy = disp[o + 1] ?? 0;
+      const dz = disp[o + 2] ?? 0;
+      const mag = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+      const ex = rx + dx * BIOMECH_VECTOR_SCALE;
+      const ey = ry + dy * BIOMECH_VECTOR_SCALE;
+      const ez = rz + dz * BIOMECH_VECTOR_SCALE;
+
+      const c =
+        mag < 2.0 ? COLOR_EMERALD : mag <= 5.0 ? COLOR_AMBER : COLOR_ROSE;
+
+      const vo = i * 6;
+      positions[vo] = rx;
+      positions[vo + 1] = ry;
+      positions[vo + 2] = rz;
+      positions[vo + 3] = ex;
+      positions[vo + 4] = ey;
+      positions[vo + 5] = ez;
+
+      // Subtle dimmer tail at rest node, bright tip color at displaced position
+      colors[vo] = c.r * 0.55;
+      colors[vo + 1] = c.g * 0.55;
+      colors[vo + 2] = c.b * 0.55;
+      colors[vo + 3] = c.r;
+      colors[vo + 4] = c.g;
+      colors[vo + 5] = c.b;
+
+      if (tipMeshRef.current) {
+        dummy.position.set(ex, ey, ez);
+        const s = mag > 5.0 ? 1.25 : mag >= 2.0 ? 1.05 : 0.85;
+        dummy.scale.setScalar(s);
+        dummy.updateMatrix();
+        tipMeshRef.current.setMatrixAt(i, dummy.matrix);
+        tipMeshRef.current.setColorAt(i, c);
+      }
+    }
+
+    lineGeometry.setAttribute(
+      "position",
+      new THREE.BufferAttribute(positions, 3),
+    );
+    lineGeometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    lineGeometry.setDrawRange(0, nodeCount * 2);
+    lineGeometry.computeBoundingSphere();
+
+    if (tipMeshRef.current) {
+      tipMeshRef.current.instanceMatrix.needsUpdate = true;
+      if (tipMeshRef.current.instanceColor) {
+        tipMeshRef.current.instanceColor.needsUpdate = true;
+      }
+    }
+  }, [biomechResult, lineGeometry, nodeCount]);
+
+  useEffect(() => {
+    return () => {
+      lineGeometry.dispose();
+      lineMaterial.dispose();
+      tipGeometry.dispose();
+      tipMaterial.dispose();
+    };
+  }, [lineGeometry, lineMaterial, tipGeometry, tipMaterial]);
+
+  const gravityArrow = useMemo(() => {
+    const g = new THREE.Vector3(...biomechResult.gravityVector);
+    if (g.lengthSq() < 1e-6) {
+      g.set(0, -1, 0);
+    } else {
+      g.normalize();
+    }
+    const quat = new THREE.Quaternion();
+    if (g.y < -0.9999) {
+      quat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+    } else {
+      quat.setFromUnitVectors(UP_AXIS, g);
+    }
+    const shaftLen = 22;
+    const origin = new THREE.Vector3(...GRAVITY_ARROW_ORIGIN);
+    const shaftMid = origin.clone().add(g.clone().multiplyScalar(shaftLen * 0.5));
+    const tipPos = origin.clone().add(g.clone().multiplyScalar(shaftLen + 2.5));
+    return { origin, quat, shaftLen, shaftMid, tipPos };
+  }, [biomechResult.gravityVector]);
+
+  return (
+    <group name="biomech-overlay-3d">
+      {/* 36-Node XPBD Displacement Vector Field (2.2x visual amplification) */}
+      <lineSegments
+        geometry={lineGeometry}
+        material={lineMaterial}
+        frustumCulled={false}
+        renderOrder={6}
+      />
+      <instancedMesh
+        ref={tipMeshRef}
+        args={[tipGeometry, tipMaterial, nodeCount]}
+        frustumCulled={false}
+        renderOrder={7}
+      />
+
+      {/* Live 3D Gravity Vector Compass Arrow (Superior-Anterior Cranial Corner) */}
+      <group name="biomech-gravity-arrow">
+        <mesh position={gravityArrow.origin}>
+          <sphereGeometry args={[2.0, 16, 12]} />
+          <meshStandardMaterial
+            color="#38bdf8"
+            emissive="#0284c7"
+            emissiveIntensity={0.65}
+            roughness={0.2}
+          />
+        </mesh>
+        <mesh position={gravityArrow.origin} rotation={[Math.PI / 2, 0, 0]}>
+          <ringGeometry args={[3.4, 4.3, 28]} />
+          <meshBasicMaterial
+            color="#38bdf8"
+            transparent
+            opacity={0.45}
+            side={THREE.DoubleSide}
+            depthWrite={false}
+          />
+        </mesh>
+        <mesh position={gravityArrow.shaftMid} quaternion={gravityArrow.quat}>
+          <cylinderGeometry args={[0.72, 0.72, gravityArrow.shaftLen, 10]} />
+          <meshStandardMaterial
+            color="#f59e0b"
+            emissive="#b45309"
+            emissiveIntensity={0.75}
+            roughness={0.22}
+          />
+        </mesh>
+        <mesh position={gravityArrow.tipPos} quaternion={gravityArrow.quat}>
+          <coneGeometry args={[2.4, 5.8, 14]} />
+          <meshStandardMaterial
+            color="#fbbf24"
+            emissive="#d97706"
+            emissiveIntensity={0.85}
+            roughness={0.2}
+          />
+        </mesh>
+        <Html
+          position={[
+            GRAVITY_ARROW_ORIGIN[0],
+            GRAVITY_ARROW_ORIGIN[1] + 7,
+            GRAVITY_ARROW_ORIGIN[2],
+          ]}
+          center
+          distanceFactor={230}
+          style={{ pointerEvents: "none" }}
+        >
+          <div className="whitespace-nowrap rounded border border-amber-400/50 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-200 shadow-lg">
+            g [{biomechResult.gravityVector.map((v) => v.toFixed(1)).join(", ")}]
+          </div>
+        </Html>
+      </group>
+    </group>
+  );
+}
+
 function CameraControllerAndSnapshot({
   cameraPreset,
   cameraResetNonce,
@@ -762,6 +976,10 @@ export const NeuroViewport3D = forwardRef<
     brainShiftVector = [0, -1, 0],
     brainShiftMeanMm = 5,
     anatomyConfig,
+    biomechResult = null,
+    biomechPhysicsMask,
+    showShiftVectors = false,
+    showGhostAura = true,
   },
   ref,
 ) {
@@ -834,13 +1052,22 @@ export const NeuroViewport3D = forwardRef<
           position={[0, -76, -14]}
         />
 
-        {/* Stage 2: High-Fidelity Proportional MNI152 3D Anatomical Atlas */}
+        {/* Stage 2 + Stage 3: High-Fidelity 16-Layer MNI152 Atlas + Ghost Physics + Live Parenchymal Shift */}
         {resolvedAnatomy.showMniAtlas && (
           <MniAnatomyAtlasMesh
             layers={resolvedAnatomy.layers}
             cortexOpacity={resolvedAnatomy.cortexOpacity}
             clipping={resolvedAnatomy.clipping}
+            parenchymalShiftMm={biomechResult?.bulkShiftVectorMm}
+            csfEffacementPct={biomechResult?.csfCisternEffacementPct}
+            physicsMask={biomechPhysicsMask}
+            showGhostAura={showGhostAura}
           />
+        )}
+
+        {/* Stage 3: Live 36-Node Monro-Kellie XPBD Displacement Vectors & Gravity Compass */}
+        {biomechResult && showShiftVectors && (
+          <BiomechOverlay3D biomechResult={biomechResult} />
         )}
 
         {/* Optional Parametric SDF Cranial Dome Overlay */}

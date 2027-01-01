@@ -10,9 +10,13 @@ import {
   Cpu,
   Download,
   Eye,
+  EyeOff,
+  Ghost,
   KeyRound,
   Layers,
+  Link2,
   Loader2,
+  Magnet,
   Play,
   RotateCcw,
   Scissors,
@@ -24,11 +28,20 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  BIOMECH_PHYS_ALL,
+  BIOMECH_PHYS_CSF,
+  BIOMECH_PHYS_DURA,
+  BIOMECH_PHYS_NERVES,
+  BIOMECH_PHYS_SKULL,
+  BIOMECH_PHYS_VESSELS,
   COMPLIANCE_DISCLAIMER,
   PHANTOMS,
   RESEARCH_ATLAS_LABEL,
+  SURGICAL_HEAD_POSITIONS,
   getPhantomById,
+  solveCranialBiomechanics,
   sphericalToEntryPoint,
+  sweepSurgicalPositions,
   type CorridorRequest,
   type FailureFactor,
   type MonteCarloResult,
@@ -36,6 +49,7 @@ import {
   type PhantomId,
   type SphericalEntry,
   type StructureCategory,
+  type SurgicalHeadPositionId,
   type Vec3,
 } from "@simforge/sim-core-ts";
 import type {
@@ -60,7 +74,7 @@ import {
   type SimulationMode,
 } from "@/components/NeuroViewport3D";
 
-type DrawerTab = "physics" | "anatomy" | "gemini";
+type DrawerTab = "physics" | "anatomy" | "biomech" | "gemini";
 type ComparisonView = "naive" | "optimized";
 type AnatomyPresetId =
   | "translucent-full"
@@ -80,7 +94,7 @@ const ANATOMY_PRESETS: AnatomyPresetDef[] = [
   {
     id: "translucent-full",
     label: "Translucent Full",
-    subtitle: "36% cortex + deep neurovascular + vault",
+    subtitle: "36% cortex + 16-layer neurovascular & vault",
     cortexOpacity: 0.36,
     layers: {
       cortexLeft: true,
@@ -93,6 +107,10 @@ const ANATOMY_PRESETS: AnatomyPresetDef[] = [
       tracts: true,
       arteries: true,
       veins: true,
+      cranialNerves: true,
+      duraFalxTentorium: true,
+      csfCisterns: true,
+      foramenMagnum: true,
       skullInner: true,
       skullOuter: false,
     },
@@ -113,6 +131,10 @@ const ANATOMY_PRESETS: AnatomyPresetDef[] = [
       tracts: false,
       arteries: true,
       veins: true,
+      cranialNerves: true,
+      duraFalxTentorium: false,
+      csfCisterns: false,
+      foramenMagnum: true,
       skullInner: false,
       skullOuter: false,
     },
@@ -120,7 +142,7 @@ const ANATOMY_PRESETS: AnatomyPresetDef[] = [
   {
     id: "deep-neurovascular",
     label: "Deep Neurovascular",
-    subtitle: "Cortex stripped — CoW, MCA/ACA/PCA, CST",
+    subtitle: "Cortex stripped — CoW, nerves, dura & cisterns",
     cortexOpacity: 0.0,
     layers: {
       cortexLeft: false,
@@ -133,6 +155,10 @@ const ANATOMY_PRESETS: AnatomyPresetDef[] = [
       tracts: true,
       arteries: true,
       veins: true,
+      cranialNerves: true,
+      duraFalxTentorium: true,
+      csfCisterns: true,
+      foramenMagnum: true,
       skullInner: true,
       skullOuter: false,
     },
@@ -140,7 +166,7 @@ const ANATOMY_PRESETS: AnatomyPresetDef[] = [
   {
     id: "mid-sagittal",
     label: "Mid-Sagittal Cut",
-    subtitle: "R stripped, L 92%, midline ACA & brainstem",
+    subtitle: "R stripped, L 92%, falx, ACA & brainstem",
     cortexOpacity: 0.92,
     layers: {
       cortexLeft: true,
@@ -153,6 +179,10 @@ const ANATOMY_PRESETS: AnatomyPresetDef[] = [
       tracts: true,
       arteries: true,
       veins: true,
+      cranialNerves: true,
+      duraFalxTentorium: true,
+      csfCisterns: true,
+      foramenMagnum: true,
       skullInner: false,
       skullOuter: false,
     },
@@ -163,6 +193,7 @@ const ANATOMY_LAYER_META: Array<{
   key: keyof MniAnatomyLayerVisibility;
   label: string;
   swatch: string;
+  physicsBit?: number;
 }> = [
   { key: "cortexLeft", label: "Left Cortex (fsavg5)", swatch: "#d89a94" },
   { key: "cortexRight", label: "Right Cortex (fsavg5)", swatch: "#d89a94" },
@@ -172,11 +203,113 @@ const ANATOMY_LAYER_META: Array<{
   { key: "thalamus", label: "Thalamus", swatch: "#a78bfa" },
   { key: "deepNuclei", label: "Deep Nuclei (Striatum)", swatch: "#818cf8" },
   { key: "tracts", label: "White Matter Tracts", swatch: "#f59e0b" },
-  { key: "arteries", label: "Arterial Tree (CoW)", swatch: "#e11d48" },
-  { key: "veins", label: "Venous Sinuses", swatch: "#2563eb" },
-  { key: "skullInner", label: "Inner Skull Vault", swatch: "#cbd5e1" },
+  {
+    key: "arteries",
+    label: "Arterial Tree (CoW)",
+    swatch: "#e11d48",
+    physicsBit: BIOMECH_PHYS_VESSELS,
+  },
+  {
+    key: "veins",
+    label: "Venous Sinuses",
+    swatch: "#2563eb",
+    physicsBit: BIOMECH_PHYS_VESSELS,
+  },
+  {
+    key: "duraFalxTentorium",
+    label: "Falx & Tentorium",
+    swatch: "#d8dee9",
+    physicsBit: BIOMECH_PHYS_DURA,
+  },
+  {
+    key: "csfCisterns",
+    label: "Basal CSF Cisterns",
+    swatch: "#22d3ee",
+    physicsBit: BIOMECH_PHYS_CSF,
+  },
+  {
+    key: "cranialNerves",
+    label: "Cranial Nerves",
+    swatch: "#fde047",
+    physicsBit: BIOMECH_PHYS_NERVES,
+  },
+  { key: "foramenMagnum", label: "Foramen Magnum", swatch: "#e2ddd0" },
+  {
+    key: "skullInner",
+    label: "Inner Skull Vault",
+    swatch: "#cbd5e1",
+    physicsBit: BIOMECH_PHYS_SKULL,
+  },
   { key: "skullOuter", label: "Outer Skull Contour", swatch: "#94a3b8" },
 ];
+
+const SHORT_POSITION_LABELS: Record<SurgicalHeadPositionId, string> = {
+  supine: "Supine",
+  sitting: "Sitting",
+  prone: "Prone",
+  "lateral-right-down": "Right Lateral",
+  "lateral-left-down": "Left Lateral",
+  "park-bench-3quarter": "Park-Bench 3/4",
+};
+
+interface GhostPhysicsDomainSpec {
+  id: string;
+  label: string;
+  swatch: string;
+  physicsBit: number;
+  layerKeys: Array<keyof MniAnatomyLayerVisibility>;
+}
+
+const GHOST_PHYSICS_DOMAINS: GhostPhysicsDomainSpec[] = [
+  {
+    id: "skull",
+    label: "Skull Vault (Monro-Kellie)",
+    swatch: "#cbd5e1",
+    physicsBit: BIOMECH_PHYS_SKULL,
+    layerKeys: ["skullInner"],
+  },
+  {
+    id: "dura",
+    label: "Falx & Tentorium (Dura)",
+    swatch: "#d8dee9",
+    physicsBit: BIOMECH_PHYS_DURA,
+    layerKeys: ["duraFalxTentorium"],
+  },
+  {
+    id: "csf",
+    label: "CSF Buoyancy & Cisterns",
+    swatch: "#22d3ee",
+    physicsBit: BIOMECH_PHYS_CSF,
+    layerKeys: ["csfCisterns"],
+  },
+  {
+    id: "vessels",
+    label: "Vascular Tree & Sinuses",
+    swatch: "#e11d48",
+    physicsBit: BIOMECH_PHYS_VESSELS,
+    layerKeys: ["arteries", "veins"],
+  },
+  {
+    id: "nerves",
+    label: "Cranial Nerves (II–VIII)",
+    swatch: "#fde047",
+    physicsBit: BIOMECH_PHYS_NERVES,
+    layerKeys: ["cranialNerves"],
+  },
+];
+
+function biomechRiskTone(pct: number): {
+  text: string;
+  bar: string;
+} {
+  if (pct < 25) {
+    return { text: "text-emerald-300", bar: "bg-emerald-500" };
+  }
+  if (pct < 60) {
+    return { text: "text-amber-300", bar: "bg-amber-400" };
+  }
+  return { text: "text-rose-300", bar: "bg-rose-500" };
+}
 
 interface CorridorSnapshot {
   spherical: SphericalEntry;
@@ -690,6 +823,18 @@ export function SimForgeWorkbench() {
   const [activeAnatomyPreset, setActiveAnatomyPreset] =
     useState<AnatomyPresetId | null>("translucent-full");
 
+  // Stage 3: Monro-Kellie XPBD Biomechanics & Ghost Physics state
+  const [headPitchDeg, setHeadPitchDeg] = useState(0);
+  const [headRollDeg, setHeadRollDeg] = useState(0);
+  const [csfDrainageFraction, setCsfDrainageFraction] = useState(0.35);
+  const [parenchymaStiffnessKpa, setParenchymaStiffnessKpa] = useState(1.8);
+  const [biomechPhysicsMask, setBiomechPhysicsMask] =
+    useState<number>(BIOMECH_PHYS_ALL);
+  const [coupleBiomechToCorridor, setCoupleBiomechToCorridor] = useState(false);
+  const [showShiftVectors, setShowShiftVectors] = useState(false);
+  const [showGhostAura, setShowGhostAura] = useState(true);
+  const shiftVectorsUserTouchedRef = useRef(false);
+
   const [result, setResult] = useState<MonteCarloResult | null>(null);
   const [workerRoundTripMs, setWorkerRoundTripMs] = useState<number>(0);
   const [isSimulating, setIsSimulating] = useState(false);
@@ -759,6 +904,65 @@ export function SimForgeWorkbench() {
     [],
   );
 
+  const biomechResult = useMemo(
+    () =>
+      solveCranialBiomechanics({
+        headPitchDeg,
+        headRollDeg,
+        csfDrainageFraction,
+        parenchymaStiffnessKpa,
+        physicsMask: biomechPhysicsMask,
+      }),
+    [
+      biomechPhysicsMask,
+      csfDrainageFraction,
+      headPitchDeg,
+      headRollDeg,
+      parenchymaStiffnessKpa,
+    ],
+  );
+
+  const skullOnReferenceResult = useMemo(
+    () =>
+      solveCranialBiomechanics({
+        headPitchDeg,
+        headRollDeg,
+        csfDrainageFraction,
+        parenchymaStiffnessKpa,
+        physicsMask: biomechPhysicsMask | BIOMECH_PHYS_SKULL,
+      }),
+    [
+      biomechPhysicsMask,
+      csfDrainageFraction,
+      headPitchDeg,
+      headRollDeg,
+      parenchymaStiffnessKpa,
+    ],
+  );
+
+  const positionSweep = useMemo(
+    () =>
+      sweepSurgicalPositions({
+        csfDrainageFraction,
+        parenchymaStiffnessKpa,
+        physicsMask: biomechPhysicsMask,
+      }),
+    [biomechPhysicsMask, csfDrainageFraction, parenchymaStiffnessKpa],
+  );
+
+  const skullPhysicsOn = (biomechPhysicsMask & BIOMECH_PHYS_SKULL) !== 0;
+  const skullSagRatio = useMemo(() => {
+    const base = Math.max(0.05, skullOnReferenceResult.meanDisplacementMm);
+    return biomechResult.meanDisplacementMm / base;
+  }, [biomechResult.meanDisplacementMm, skullOnReferenceResult.meanDisplacementMm]);
+
+  const effectiveBrainShiftVector: Vec3 = coupleBiomechToCorridor
+    ? biomechResult.gravityVector
+    : params.brainShiftVector;
+  const effectiveBrainShiftMeanMm: number = coupleBiomechToCorridor
+    ? biomechResult.meanDisplacementMm
+    : params.brainShiftMeanMm;
+
   const buildRequest = useCallback(
     (
       overrideEntry?: Vec3,
@@ -766,10 +970,12 @@ export function SimForgeWorkbench() {
     ): CorridorRequest => {
       const merged: PerturbationParams = {
         ...params,
+        brainShiftMeanMm: effectiveBrainShiftMeanMm,
+        brainShiftVector: effectiveBrainShiftVector,
         ...overrideParams,
-        brainShiftVector: (overrideParams?.brainShiftVector ??
-          params.brainShiftVector) as Vec3,
       };
+      const resolvedShiftVec = (overrideParams?.brainShiftVector ??
+        merged.brainShiftVector) as Vec3;
       return {
         phantomId: phantom.id,
         entryPoint: overrideEntry ?? entryPoint,
@@ -780,12 +986,19 @@ export function SimForgeWorkbench() {
         sigmaEntryMm: merged.sigmaEntryMm,
         sigmaAngleDeg: merged.sigmaAngleDeg,
         brainShiftMeanMm: merged.brainShiftMeanMm,
-        brainShiftVector: merged.brainShiftVector,
+        brainShiftVector: resolvedShiftVec,
         seed: merged.seed,
         maxVisualRays: 420,
       };
     },
-    [entryPoint, params, phantom.id, phantom.target.center],
+    [
+      effectiveBrainShiftMeanMm,
+      effectiveBrainShiftVector,
+      entryPoint,
+      params,
+      phantom.id,
+      phantom.target.center,
+    ],
   );
 
   // Trigger off-main-thread Web Worker simulation whenever geometry or physics change
@@ -847,6 +1060,7 @@ export function SimForgeWorkbench() {
       ...phantom.defaultParams,
       brainShiftVector: [...phantom.defaultParams.brainShiftVector] as Vec3,
     });
+    setCoupleBiomechToCorridor(false);
     setNaiveBaseline(null);
     setOptimizedWinner(null);
     setOptimizationIterations([]);
@@ -859,6 +1073,59 @@ export function SimForgeWorkbench() {
       `Restored θ=${phantom.naiveEntrySpherical.thetaDeg}°, φ=${phantom.naiveEntrySpherical.phiDeg}° and baseline stochastic parameters.`,
     );
   }, [appendTrace, phantom]);
+
+  const handleSelectTab = useCallback((tab: DrawerTab) => {
+    setActiveTab(tab);
+    if (tab === "biomech" && !shiftVectorsUserTouchedRef.current) {
+      setShowShiftVectors(true);
+    }
+  }, []);
+
+  const handleTogglePhysicsBit = useCallback((bit: number) => {
+    setBiomechPhysicsMask((prev) => (prev ^ bit) >>> 0);
+  }, []);
+
+  const handleToggleDomainVisual = useCallback(
+    (layerKeys: Array<keyof MniAnatomyLayerVisibility>) => {
+      setActiveAnatomyPreset(null);
+      setAnatomyConfig((prev) => {
+        const currentlyVisible = layerKeys.some((k) => prev.layers[k]);
+        const nextVal = !currentlyVisible;
+        const nextLayers = { ...prev.layers };
+        for (const k of layerKeys) {
+          nextLayers[k] = nextVal;
+        }
+        return {
+          ...prev,
+          layers: nextLayers,
+        };
+      });
+    },
+    [],
+  );
+
+  const handleDemoGhostSkull = useCallback(() => {
+    setActiveAnatomyPreset(null);
+    setAnatomyConfig((prev) => ({
+      ...prev,
+      showMniAtlas: true,
+      layers: {
+        ...prev.layers,
+        skullInner: false,
+        skullOuter: false,
+      },
+    }));
+    setBiomechPhysicsMask((prev) => (prev | BIOMECH_PHYS_SKULL) >>> 0);
+    setShowGhostAura(true);
+    setShowShiftVectors(true);
+    shiftVectorsUserTouchedRef.current = true;
+  }, []);
+
+  const handleToggleCompareSkullPhysicsOff = useCallback(() => {
+    setBiomechPhysicsMask((prev) => (prev ^ BIOMECH_PHYS_SKULL) >>> 0);
+    setShowShiftVectors(true);
+    shiftVectorsUserTouchedRef.current = true;
+  }, []);
 
   const handleSelectCameraPreset = useCallback((preset: CameraPreset) => {
     setCameraPreset(preset);
@@ -1554,9 +1821,13 @@ export function SimForgeWorkbench() {
           cameraPreset={cameraPreset}
           cameraResetNonce={cameraResetNonce}
           showLabels={showLabels}
-          brainShiftVector={params.brainShiftVector}
-          brainShiftMeanMm={params.brainShiftMeanMm}
+          brainShiftVector={effectiveBrainShiftVector}
+          brainShiftMeanMm={effectiveBrainShiftMeanMm}
           anatomyConfig={anatomyConfig}
+          biomechResult={biomechResult}
+          biomechPhysicsMask={biomechPhysicsMask}
+          showShiftVectors={showShiftVectors}
+          showGhostAura={showGhostAura}
         />
       </div>
 
@@ -1856,44 +2127,56 @@ export function SimForgeWorkbench() {
         </button>
 
         {drawerOpen && (
-          <aside className="pointer-events-auto flex max-h-full w-[362px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
-            {/* Drawer Tab Header */}
-            <div className="grid grid-cols-[1.15fr_0.8fr_1.15fr] gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
+          <aside className="pointer-events-auto flex max-h-full w-[372px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
+            {/* Drawer Tab Header (4 crisp single-row tabs) */}
+            <div className="grid grid-cols-4 gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
               <button
                 type="button"
-                onClick={() => setActiveTab("physics")}
-                className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
+                onClick={() => handleSelectTab("physics")}
+                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
                   activeTab === "physics"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <SlidersHorizontal className="h-3 w-3 shrink-0 text-cyan-400" />
-                <span className="truncate">Physics &amp; Geometry</span>
+                <span>Physics</span>
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab("anatomy")}
-                className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
+                onClick={() => handleSelectTab("anatomy")}
+                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
                   activeTab === "anatomy"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <Layers className="h-3 w-3 shrink-0 text-rose-400" />
-                <span className="truncate">Anatomy</span>
+                <span>Anatomy</span>
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab("gemini")}
-                className={`flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
+                onClick={() => handleSelectTab("biomech")}
+                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                  activeTab === "biomech"
+                    ? "bg-slate-800 text-white shadow"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Activity className="h-3 w-3 shrink-0 text-amber-400" />
+                <span>Biomech</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectTab("gemini")}
+                className={`flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
                   activeTab === "gemini"
                     ? "bg-slate-800 text-white shadow"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
-                <span className="truncate">Gemini Closed-Loop</span>
+                <span>Gemini</span>
               </button>
             </div>
 
@@ -2058,7 +2341,7 @@ export function SimForgeWorkbench() {
                         Quick Anatomical Presets
                       </span>
                       <span className="font-mono text-[9px] text-slate-500">
-                        MNI152 · 12 layers
+                        MNI152 · 16 layers
                       </span>
                     </div>
                     <div className="grid grid-cols-2 gap-1.5">
@@ -2141,6 +2424,10 @@ export function SimForgeWorkbench() {
                     <div className="grid grid-cols-2 gap-1.5">
                       {ANATOMY_LAYER_META.map((layer) => {
                         const isOn = anatomyConfig.layers[layer.key];
+                        const isGhostActive =
+                          !isOn &&
+                          layer.physicsBit !== undefined &&
+                          (biomechPhysicsMask & layer.physicsBit) !== 0;
                         return (
                           <button
                             key={layer.key}
@@ -2149,7 +2436,9 @@ export function SimForgeWorkbench() {
                             className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-left text-[10px] font-medium transition ${
                               isOn
                                 ? "border-slate-700 bg-slate-900/90 text-slate-100"
-                                : "border-slate-800/70 bg-slate-950/50 text-slate-500 hover:border-slate-700 hover:text-slate-300"
+                                : isGhostActive
+                                  ? "border-violet-500/40 bg-violet-950/30 text-violet-200 hover:border-violet-400/60"
+                                  : "border-slate-800/70 bg-slate-950/50 text-slate-500 hover:border-slate-700 hover:text-slate-300"
                             }`}
                           >
                             <span
@@ -2162,6 +2451,11 @@ export function SimForgeWorkbench() {
                             <span className="min-w-0 flex-1 truncate">
                               {layer.label}
                             </span>
+                            {isGhostActive && (
+                              <span className="shrink-0 rounded bg-violet-500/25 px-1 py-0.5 font-mono text-[8px] font-bold text-cyan-200">
+                                GHOST
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -2305,6 +2599,565 @@ export function SimForgeWorkbench() {
                       <span className="text-emerald-300">
                         [{targetMni.map((v) => v.toFixed(1)).join(", ")}] mm
                       </span>
+                    </div>
+                  </div>
+                </>
+              ) : activeTab === "biomech" ? (
+                <>
+                  {/* 1. Couple Biomech -> Corridor Shift Toggle */}
+                  <div className="space-y-1.5 rounded-lg border border-slate-800/90 bg-slate-900/60 p-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setCoupleBiomechToCorridor((c) => !c)}
+                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-semibold transition ${
+                        coupleBiomechToCorridor
+                          ? "border-cyan-400/60 bg-cyan-500/20 text-cyan-100 shadow"
+                          : "border-slate-700/80 bg-slate-950/70 text-slate-200 hover:border-slate-600"
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Link2
+                          className={`h-3.5 w-3.5 ${
+                            coupleBiomechToCorridor
+                              ? "text-cyan-300"
+                              : "text-slate-400"
+                          }`}
+                        />
+                        Couple Biomech → Corridor Shift
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                          coupleBiomechToCorridor
+                            ? "bg-cyan-400/25 text-cyan-200"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {coupleBiomechToCorridor ? "COUPLED" : "OFF"}
+                      </span>
+                    </button>
+                    <p className="text-[10px] leading-snug text-slate-400">
+                      {coupleBiomechToCorridor
+                        ? `Live XPBD gravity [${biomechResult.gravityVector.map((v) => v.toFixed(2)).join(", ")}] & ${biomechResult.meanDisplacementMm.toFixed(2)} mm shift driving 10,000-ray Monte Carlo.`
+                        : "OFF preserves V1 Sylvian baseline. Toggle ON to feed live XPBD gravity & displacement into the corridor solver."}
+                    </p>
+                  </div>
+
+                  {/* 2. Head Orientation Presets (6 Surgical Positions) */}
+                  <div className="space-y-2 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <Activity className="h-3 w-3 text-amber-400" />
+                        Surgical Head Orientation
+                      </span>
+                      <span className="font-mono text-[9px] text-amber-300">
+                        g=[{biomechResult.gravityVector.map((v) => v.toFixed(1)).join(",")}]
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {SURGICAL_HEAD_POSITIONS.map((preset) => {
+                        const isActive =
+                          Math.abs(headPitchDeg - preset.headPitchDeg) < 0.5 &&
+                          Math.abs(headRollDeg - preset.headRollDeg) < 0.5;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setHeadPitchDeg(preset.headPitchDeg);
+                              setHeadRollDeg(preset.headRollDeg);
+                            }}
+                            className={`rounded-lg border px-2 py-1.5 text-left transition ${
+                              isActive
+                                ? "border-amber-400/55 bg-amber-500/15 text-amber-100 shadow"
+                                : "border-slate-800/90 bg-slate-900/65 text-slate-200 hover:border-slate-700 hover:bg-slate-900"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1 text-[10px] font-semibold">
+                              <span className="truncate">
+                                {SHORT_POSITION_LABELS[preset.id]}
+                              </span>
+                              <span className="shrink-0 font-mono text-[9px] text-slate-400">
+                                {preset.headPitchDeg}°/{preset.headRollDeg}°
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 3. Pitch / Roll / CSF Drainage / Stiffness Sliders + 3D Overlays */}
+                  <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                    <SliderRow
+                      id="slider-head-pitch"
+                      label="Head Pitch (Supine 0° → Sitting 90°)"
+                      value={headPitchDeg}
+                      min={-90}
+                      max={90}
+                      step={1}
+                      unit="°"
+                      onChange={setHeadPitchDeg}
+                    />
+                    <SliderRow
+                      id="slider-head-roll"
+                      label="Head Roll (Left -90° / Right +90° / Prone 180°)"
+                      value={headRollDeg}
+                      min={-180}
+                      max={180}
+                      step={1}
+                      unit="°"
+                      onChange={setHeadRollDeg}
+                    />
+                    <SliderRow
+                      id="slider-csf-drain"
+                      label="CSF Drainage (Buoyancy Loss)"
+                      value={Math.round(csfDrainageFraction * 100)}
+                      min={0}
+                      max={50}
+                      step={1}
+                      unit="%"
+                      onChange={(pct) => setCsfDrainageFraction(pct / 100)}
+                    />
+                    <SliderRow
+                      id="slider-parenchyma-stiffness"
+                      label="Parenchyma Stiffness"
+                      value={parenchymaStiffnessKpa}
+                      min={0.8}
+                      max={4.0}
+                      step={0.1}
+                      unit=" kPa"
+                      onChange={setParenchymaStiffnessKpa}
+                    />
+
+                    <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          shiftVectorsUserTouchedRef.current = true;
+                          setShowShiftVectors((s) => !s);
+                        }}
+                        className={`flex items-center justify-between rounded-md border px-2 py-1.5 text-[10px] font-medium transition ${
+                          showShiftVectors
+                            ? "border-amber-400/50 bg-amber-500/15 text-amber-100"
+                            : "border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <span>3D Shift Vectors</span>
+                        <span className="font-mono text-[9px]">
+                          {showShiftVectors ? "ON" : "OFF"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowGhostAura((s) => !s)}
+                        className={`flex items-center justify-between rounded-md border px-2 py-1.5 text-[10px] font-medium transition ${
+                          showGhostAura
+                            ? "border-violet-400/50 bg-violet-500/15 text-violet-100"
+                            : "border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <span>Ghost Aura</span>
+                        <span className="font-mono text-[9px]">
+                          {showGhostAura ? "ON" : "OFF"}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 4. Visual Strip vs. Ghost Physics Control Table */}
+                  <div className="space-y-2 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <Ghost className="h-3 w-3 text-violet-400" />
+                        Visual Strip vs. Ghost Physics
+                      </span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        mask 0x{biomechPhysicsMask.toString(16).padStart(2, "0")}
+                      </span>
+                    </div>
+
+                    {/* 1-Click Demo Presets */}
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleDemoGhostSkull}
+                        className="rounded-lg border border-violet-500/45 bg-gradient-to-r from-violet-600/25 to-cyan-600/25 px-2 py-1.5 text-left text-[10px] font-semibold text-violet-100 transition hover:from-violet-500/35 hover:to-cyan-500/35"
+                      >
+                        <div>Demo Ghost Skull</div>
+                        <div className="text-[9px] font-normal text-cyan-200/85">
+                          Hide skull · Vault phys ON
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleCompareSkullPhysicsOff}
+                        className={`rounded-lg border px-2 py-1.5 text-left text-[10px] font-semibold transition ${
+                          !skullPhysicsOn
+                            ? "border-rose-400/60 bg-rose-500/20 text-rose-100"
+                            : "border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                        }`}
+                      >
+                        <div>
+                          {skullPhysicsOn
+                            ? "Compare Skull Phys OFF"
+                            : "Skull Phys OFF (Restore)"}
+                        </div>
+                        <div className="font-mono text-[9px] font-normal opacity-85">
+                          {skullPhysicsOn
+                            ? "See ~2.35× sag release"
+                            : `Active: ${skullSagRatio.toFixed(2)}× sag`}
+                        </div>
+                      </button>
+                    </div>
+
+                    {/* 5 Structural Domains Table */}
+                    <div className="space-y-1">
+                      {GHOST_PHYSICS_DOMAINS.map((domain) => {
+                        const isVisualOn = domain.layerKeys.some(
+                          (k) => anatomyConfig.layers[k],
+                        );
+                        const isPhysOn =
+                          (biomechPhysicsMask & domain.physicsBit) !== 0;
+                        const isGhost = !isVisualOn && isPhysOn;
+
+                        return (
+                          <div
+                            key={domain.id}
+                            className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-[10px] transition ${
+                              isGhost
+                                ? "border-violet-400/45 bg-violet-950/35"
+                                : !isPhysOn
+                                  ? "border-amber-500/35 bg-amber-950/20"
+                                  : "border-slate-800/85 bg-slate-900/65"
+                            }`}
+                          >
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-full ring-1 ring-white/25"
+                              style={{
+                                backgroundColor: domain.swatch,
+                                opacity: isVisualOn ? 1 : 0.3,
+                              }}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium text-slate-100">
+                                {domain.label}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1">
+                                {isGhost && (
+                                  <span className="rounded bg-gradient-to-r from-violet-500/35 to-cyan-500/35 px-1 py-0.2 font-mono text-[8px] font-bold tracking-wider text-cyan-200 ring-1 ring-cyan-400/40">
+                                    GHOST
+                                  </span>
+                                )}
+                                {!isPhysOn && (
+                                  <span className="rounded bg-amber-500/25 px-1 py-0.2 font-mono text-[8px] font-bold tracking-wider text-amber-200 ring-1 ring-amber-400/40">
+                                    REMOVED
+                                  </span>
+                                )}
+                                {isVisualOn && isPhysOn && (
+                                  <span className="font-mono text-[8px] text-slate-500">
+                                    VISIBLE + ACTIVE
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Visual Strip / Show Toggle */}
+                            <button
+                              type="button"
+                              title={
+                                isVisualOn
+                                  ? "Strip visually (keep physics independent)"
+                                  : "Show structure visually"
+                              }
+                              onClick={() =>
+                                handleToggleDomainVisual(domain.layerKeys)
+                              }
+                              className={`flex items-center gap-1 rounded border px-1.5 py-1 font-mono text-[9px] font-medium transition ${
+                                isVisualOn
+                                  ? "border-slate-700 bg-slate-800/90 text-slate-200 hover:border-slate-600"
+                                  : "border-slate-800 bg-slate-950/80 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                              }`}
+                            >
+                              {isVisualOn ? (
+                                <Eye className="h-2.5 w-2.5 text-cyan-300" />
+                              ) : (
+                                <EyeOff className="h-2.5 w-2.5 text-slate-500" />
+                              )}
+                              <span>{isVisualOn ? "Show" : "Strip"}</span>
+                            </button>
+
+                            {/* Mechanical Physics ON / OFF Toggle */}
+                            <button
+                              type="button"
+                              title={
+                                isPhysOn
+                                  ? "Disable mechanical constraint in XPBD solver"
+                                  : "Enable mechanical constraint in XPBD solver"
+                              }
+                              onClick={() =>
+                                handleTogglePhysicsBit(domain.physicsBit)
+                              }
+                              className={`flex items-center gap-1 rounded border px-1.5 py-1 font-mono text-[9px] font-semibold transition ${
+                                isPhysOn
+                                  ? "border-cyan-500/45 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
+                                  : "border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                              }`}
+                            >
+                              <Magnet className="h-2.5 w-2.5" />
+                              <span>{isPhysOn ? "ON" : "OFF"}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 5. Live Biomechanical Risk Readout */}
+                  <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span>Monro-Kellie Risk Telemetry</span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        36-node XPBD
+                      </span>
+                    </div>
+
+                    {/* Top KPI Grid */}
+                    <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+                      <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                        <div className="text-[9px] uppercase text-slate-400">
+                          Bulk Shift (X, Y, Z)
+                        </div>
+                        <div className="mt-0.5 text-[11px] font-semibold text-cyan-200">
+                          [
+                          {biomechResult.bulkShiftVectorMm
+                            .map((v) => v.toFixed(1))
+                            .join(", ")}
+                          ] mm
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                        <div className="text-[9px] uppercase text-slate-400">
+                          Mean / Max Disp
+                        </div>
+                        <div className="mt-0.5 text-[11px] font-semibold text-amber-200">
+                          {biomechResult.meanDisplacementMm.toFixed(2)} /{" "}
+                          {biomechResult.maxDisplacementMm.toFixed(2)} mm
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                        <div className="text-[9px] uppercase text-slate-400">
+                          MK Compliance
+                        </div>
+                        <div
+                          className={`mt-0.5 text-[11px] font-semibold ${
+                            biomechResult.monroKellieComplianceIndex >= 60
+                              ? "text-emerald-300"
+                              : biomechResult.monroKellieComplianceIndex >= 35
+                                ? "text-amber-300"
+                                : "text-rose-300"
+                          }`}
+                        >
+                          {biomechResult.monroKellieComplianceIndex.toFixed(0)} / 100
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                        <div className="text-[9px] uppercase text-slate-400">
+                          Cistern Effacement
+                        </div>
+                        <div
+                          className={`mt-0.5 text-[11px] font-semibold ${
+                            biomechRiskTone(biomechResult.csfCisternEffacementPct)
+                              .text
+                          }`}
+                        >
+                          {biomechResult.csfCisternEffacementPct.toFixed(0)}%
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Herniation Risk Bars */}
+                    <div className="space-y-2 rounded-lg border border-slate-800/85 bg-slate-900/55 p-2.5">
+                      {(
+                        [
+                          {
+                            label: "Subfalcine (Midline)",
+                            metric: `${biomechResult.midlineShiftMm.toFixed(2)} mm`,
+                            pct: biomechResult.subfalcineRiskPct,
+                          },
+                          {
+                            label: "Uncal Notch",
+                            metric: `${biomechResult.uncalNotchClearanceMm.toFixed(2)} mm clr`,
+                            pct: biomechResult.uncalRiskPct,
+                          },
+                          {
+                            label: "Tonsillar / Foramen Mag.",
+                            metric: `${biomechResult.tonsillarDescentMm.toFixed(2)} mm`,
+                            pct: biomechResult.tonsillarRiskPct,
+                          },
+                        ] as const
+                      ).map((bar) => {
+                        const tone = biomechRiskTone(bar.pct);
+                        return (
+                          <div key={bar.label} className="space-y-1">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-slate-300">{bar.label}</span>
+                              <span className={`font-mono font-semibold ${tone.text}`}>
+                                {bar.metric} · {bar.pct.toFixed(0)}%
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className={`h-full rounded-full transition-all duration-150 ${tone.bar}`}
+                                style={{ width: `${clamp(bar.pct, 0, 100)}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Vascular Kink & Cranial Nerve Strain */}
+                    <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                      <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[9px] uppercase text-slate-400">
+                            Vascular Kink
+                          </span>
+                          <span
+                            className={`font-mono font-semibold ${
+                              biomechRiskTone(biomechResult.vesselOcclusionRiskPct)
+                                .text
+                            }`}
+                          >
+                            {biomechResult.maxVascularKinkDeg.toFixed(1)}°
+                          </span>
+                        </div>
+                        <div className="mt-0.5 font-mono text-[9px] text-slate-400">
+                          Occlusion risk:{" "}
+                          <span className="text-slate-200">
+                            {biomechResult.vesselOcclusionRiskPct.toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate text-[9px] text-rose-300">
+                          {biomechResult.mostStrainedVesselLabel}
+                        </div>
+                      </div>
+
+                      <div className="rounded-md border border-slate-800/85 bg-slate-900/65 p-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[9px] uppercase text-slate-400">
+                            Nerve Strain
+                          </span>
+                          <span
+                            className={`font-mono font-semibold ${
+                              biomechRiskTone(biomechResult.maxNerveStrainPct * 4)
+                                .text
+                            }`}
+                          >
+                            {biomechResult.maxNerveStrainPct.toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="mt-0.5 font-mono text-[9px] text-slate-400">
+                          Peak cranial nerve
+                        </div>
+                        <div className="mt-0.5 truncate text-[9px] text-yellow-200">
+                          {biomechResult.mostStrainedNerveLabel}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 6. 6-Position Angle-Sweep Predictor Table */}
+                  <div className="space-y-1.5 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span>6-Position Angle-Sweep Predictor</span>
+                      <span className="font-mono text-[9px] text-slate-500">
+                        Click row
+                      </span>
+                    </div>
+                    <div className="overflow-hidden rounded-lg border border-slate-800/90 bg-slate-900/60">
+                      <table className="w-full border-collapse text-left font-mono text-[9px]">
+                        <thead>
+                          <tr className="border-b border-slate-800 bg-slate-950/70 text-[8px] uppercase text-slate-400">
+                            <th className="px-1.5 py-1.5 font-semibold">Pos</th>
+                            <th className="px-1 py-1.5 text-right font-semibold">
+                              Mid
+                            </th>
+                            <th className="px-1 py-1.5 text-right font-semibold">
+                              Uncal
+                            </th>
+                            <th className="px-1 py-1.5 text-right font-semibold">
+                              Tons
+                            </th>
+                            <th className="px-1 py-1.5 text-right font-semibold">
+                              Vasc
+                            </th>
+                            <th className="px-1.5 py-1.5 text-right font-semibold">
+                              CN
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {positionSweep.map(({ preset, result: r }) => {
+                            const isActive =
+                              Math.abs(headPitchDeg - preset.headPitchDeg) < 0.5 &&
+                              Math.abs(headRollDeg - preset.headRollDeg) < 0.5;
+                            return (
+                              <tr
+                                key={preset.id}
+                                onClick={() => {
+                                  setHeadPitchDeg(preset.headPitchDeg);
+                                  setHeadRollDeg(preset.headRollDeg);
+                                }}
+                                className={`cursor-pointer border-t border-slate-800/60 transition ${
+                                  isActive
+                                    ? "bg-amber-500/15 text-amber-100"
+                                    : "text-slate-300 hover:bg-slate-800/60"
+                                }`}
+                              >
+                                <td className="px-1.5 py-1 font-sans text-[10px] font-medium">
+                                  {SHORT_POSITION_LABELS[preset.id]}
+                                </td>
+                                <td
+                                  className={`px-1 py-1 text-right ${
+                                    biomechRiskTone(r.subfalcineRiskPct).text
+                                  }`}
+                                >
+                                  {r.midlineShiftMm.toFixed(1)}
+                                </td>
+                                <td
+                                  className={`px-1 py-1 text-right ${
+                                    biomechRiskTone(r.uncalRiskPct).text
+                                  }`}
+                                >
+                                  {r.uncalRiskPct.toFixed(0)}%
+                                </td>
+                                <td
+                                  className={`px-1 py-1 text-right ${
+                                    biomechRiskTone(r.tonsillarRiskPct).text
+                                  }`}
+                                >
+                                  {r.tonsillarDescentMm.toFixed(1)}
+                                </td>
+                                <td
+                                  className={`px-1 py-1 text-right ${
+                                    biomechRiskTone(r.vesselOcclusionRiskPct).text
+                                  }`}
+                                >
+                                  {r.maxVascularKinkDeg.toFixed(0)}°
+                                </td>
+                                <td
+                                  className={`px-1.5 py-1 text-right ${
+                                    biomechRiskTone(r.maxNerveStrainPct * 4).text
+                                  }`}
+                                >
+                                  {r.maxNerveStrainPct.toFixed(1)}%
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     </div>
                   </div>
                 </>
