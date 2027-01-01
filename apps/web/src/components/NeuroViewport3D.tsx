@@ -961,7 +961,12 @@ function CameraControllerAndSnapshot({
   surgeryTimeline?: SurgeryTimelineResult | null;
   snapshotFnRef: React.MutableRefObject<(() => string | null) | null>;
 }) {
-  const { camera, gl, scene } = useThree();
+  const { camera, gl, scene, size } = useThree();
+  const isPortrait = size.height > 0 && size.width < size.height;
+  const portraitScale =
+    isPortrait && size.width > 0
+      ? Math.min(1.62, Math.max(1.0, 0.96 / (size.width / size.height)))
+      : 1.0;
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const animatingRef = useRef(false);
   const desiredPosRef = useRef(new THREE.Vector3(26, 44, 212));
@@ -989,12 +994,16 @@ function CameraControllerAndSnapshot({
       lesionAnchor,
       surgeryTimeline,
     );
+    if (portraitScale > 1.01) {
+      const offset = pose.position.clone().sub(pose.target).multiplyScalar(portraitScale);
+      pose.position.copy(pose.target).add(offset);
+    }
     desiredPosRef.current.copy(pose.position);
     desiredTargetRef.current.copy(pose.target);
     animatingRef.current = true;
-    // Intentionally trigger smooth transition only on preset/reset change
+    // Intentionally trigger smooth transition only on preset/reset/orientation change
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cameraPreset, cameraResetNonce]);
+  }, [cameraPreset, cameraResetNonce, isPortrait]);
 
   useFrame((_, delta) => {
     if (!animatingRef.current) return;
@@ -1170,6 +1179,7 @@ export const NeuroViewport3D = forwardRef<
   return (
     <div className="relative h-full w-full select-none bg-[radial-gradient(ellipse_at_center,_#0f172a_0%,_#050914_70%)]">
       <Canvas
+        className="touch-none"
         dpr={[1, 2]}
         camera={{ position: [26, 44, 212], fov: 38, near: 1, far: 1500 }}
         gl={{

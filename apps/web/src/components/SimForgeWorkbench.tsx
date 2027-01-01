@@ -7,8 +7,10 @@ import {
   Brain,
   Camera,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Cpu,
   Crosshair,
   Download,
@@ -29,6 +31,7 @@ import {
   Sparkles,
   Tag,
   Terminal,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -1481,7 +1484,15 @@ export function SimForgeWorkbench() {
   const [showLabels, setShowLabels] = useState(false);
 
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [hudExpanded, setHudExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<DrawerTab>("physics");
+
+  // Auto-collapse control drawer on mobile/tablet (< 1024px) so the 3D viewport stays unobstructed (~80%+ area)
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setDrawerOpen(false);
+    }
+  }, []);
   const [anatomyConfig, setAnatomyConfig] = useState<AnatomyConfig>(() => ({
     ...DEFAULT_ANATOMY_CONFIG,
     layers: { ...DEFAULT_ANATOMY_CONFIG.layers },
@@ -2753,14 +2764,14 @@ export function SimForgeWorkbench() {
       </div>
 
       {/* TOP-LEFT FLOATING CONTROL BAR */}
-      <div className="pointer-events-none absolute left-3 top-3 z-20 flex max-w-[calc(100vw-24px)] flex-col gap-2 pr-12 lg:max-w-[calc(100vw-380px)]">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-slate-800/85 bg-slate-950/78 px-3 py-2 shadow-2xl backdrop-blur-md">
+      <div className="pointer-events-none absolute left-2 right-2 top-2 z-20 flex flex-col gap-1.5 lg:left-3 lg:right-auto lg:top-3 lg:max-w-[calc(100vw-440px)] lg:gap-2">
+        <div className="no-scrollbar pointer-events-auto flex items-center gap-1.5 overflow-x-auto rounded-xl border border-slate-800/85 bg-slate-950/80 px-2 py-1.5 shadow-2xl backdrop-blur-md sm:flex-wrap sm:gap-2 sm:px-3 sm:py-2">
           {/* Brand title */}
-          <div className="mr-1 flex items-center gap-2 border-r border-slate-800 pr-3">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-cyan-500/15 ring-1 ring-cyan-400/40">
-              <Cpu className="h-4 w-4 text-cyan-400" />
+          <div className="mr-0.5 flex shrink-0 items-center gap-1.5 border-r border-slate-800 pr-2 sm:mr-1 sm:gap-2 sm:pr-3">
+            <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-cyan-500/15 ring-1 ring-cyan-400/40 sm:h-7 sm:w-7">
+              <Cpu className="h-3.5 w-3.5 text-cyan-400 sm:h-4 sm:w-4" />
             </div>
-            <div className="leading-tight">
+            <div className="hidden leading-tight sm:block">
               <div className="text-xs font-semibold tracking-tight text-white">
                 SimForge
               </div>
@@ -2771,7 +2782,7 @@ export function SimForgeWorkbench() {
           </div>
 
           {/* Phantom Selector */}
-          <div className="flex items-center gap-1 rounded-lg bg-slate-900/90 p-0.5 ring-1 ring-slate-800">
+          <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-slate-900/90 p-0.5 ring-1 ring-slate-800 sm:gap-1">
             {PHANTOMS.map((p) => {
               const active = p.id === phantomId;
               const shortLabel =
@@ -2786,7 +2797,7 @@ export function SimForgeWorkbench() {
                   type="button"
                   disabled={isBusy}
                   onClick={() => handleSelectPhantom(p.id)}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                  className={`whitespace-nowrap rounded-md px-2 py-1 text-[10.5px] font-medium transition sm:px-2.5 sm:text-[11px] ${
                     active
                       ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40"
                       : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
@@ -2799,38 +2810,42 @@ export function SimForgeWorkbench() {
           </div>
 
           {/* Mode Switch: Deterministic vs Stochastic Monte Carlo */}
-          <div className="flex items-center gap-1 rounded-lg bg-slate-900/90 p-0.5 ring-1 ring-slate-800">
+          <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-slate-900/90 p-0.5 ring-1 ring-slate-800 sm:gap-1">
             <button
               type="button"
               onClick={() => setMode("deterministic")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+              className={`flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[10.5px] font-medium transition sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
                 mode === "deterministic"
                   ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40"
                   : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
               }`}
             >
-              <Eye className="h-3 w-3" />
-              Deterministic
+              <Eye className="h-3 w-3 shrink-0" />
+              <span className="sm:hidden">Det.</span>
+              <span className="hidden sm:inline">Deterministic</span>
             </button>
             <button
               type="button"
               onClick={() => setMode("stochastic")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+              className={`flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[10.5px] font-medium transition sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
                 mode === "stochastic"
                   ? "bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40"
                   : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
               }`}
             >
-              <Activity className="h-3 w-3" />
-              Stochastic Monte Carlo ({params.numSamples.toLocaleString()} rays)
+              <Activity className="h-3 w-3 shrink-0" />
+              <span className="sm:hidden">10k MC</span>
+              <span className="hidden sm:inline">
+                Stochastic Monte Carlo ({params.numSamples.toLocaleString()} rays)
+              </span>
             </button>
           </div>
         </div>
 
         {/* Second compact row: Camera Presets + Labels + Reset */}
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center gap-1 rounded-lg border border-slate-800/80 bg-slate-950/75 px-2 py-1 backdrop-blur-md">
-            <Camera className="mr-1 h-3.5 w-3.5 text-slate-400" />
+        <div className="no-scrollbar pointer-events-auto flex items-center gap-1.5 overflow-x-auto sm:flex-wrap">
+          <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800/80 bg-slate-950/75 px-1.5 py-1 backdrop-blur-md sm:gap-1 sm:px-2">
+            <Camera className="mr-0.5 h-3 w-3 shrink-0 text-slate-400 sm:mr-1 sm:h-3.5 sm:w-3.5" />
             {(
               [
                 ["anterior", "Anterior"],
@@ -2855,7 +2870,7 @@ export function SimForgeWorkbench() {
                       ? handleFrameApproach()
                       : handleSelectCameraPreset(presetId)
                 }
-                className={`rounded px-2 py-0.5 text-[11px] font-medium transition ${
+                className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10.5px] font-medium transition sm:px-2 sm:text-[11px] ${
                   cameraPreset === presetId
                     ? "bg-slate-800 text-white ring-1 ring-slate-600"
                     : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
@@ -2869,13 +2884,13 @@ export function SimForgeWorkbench() {
           <button
             type="button"
             onClick={() => setShowLabels((s) => !s)}
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium backdrop-blur-md transition ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[10.5px] font-medium backdrop-blur-md transition sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
               showLabels
                 ? "border-cyan-500/40 bg-cyan-950/70 text-cyan-200"
                 : "border-slate-800/80 bg-slate-950/75 text-slate-300 hover:bg-slate-900"
             }`}
           >
-            <Tag className="h-3 w-3" />
+            <Tag className="h-3 w-3 shrink-0" />
             Labels
           </button>
 
@@ -2883,37 +2898,44 @@ export function SimForgeWorkbench() {
             type="button"
             disabled={isBusy}
             onClick={handleResetNaive}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-950/75 px-2.5 py-1 text-[11px] font-medium text-slate-200 backdrop-blur-md transition hover:border-slate-700 hover:bg-slate-900 disabled:opacity-50"
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-800/80 bg-slate-950/75 px-2 py-1 text-[10.5px] font-medium text-slate-200 backdrop-blur-md transition hover:border-slate-700 hover:bg-slate-900 disabled:opacity-50 sm:gap-1.5 sm:px-2.5 sm:text-[11px]"
           >
-            <RotateCcw className="h-3 w-3 text-amber-400" />
-            Reset Naive Corridor
+            <RotateCcw className="h-3 w-3 shrink-0 text-amber-400" />
+            <span className="sm:hidden">Reset</span>
+            <span className="hidden sm:inline">Reset Naive Corridor</span>
           </button>
         </div>
       </div>
 
       {/* BOTTOM-LEFT COMPACT LIVE GEOMETRY READOUT */}
-      <aside className="pointer-events-auto absolute bottom-3 left-3 z-20 w-[315px] max-w-[calc(100vw-24px)] rounded-xl border border-slate-800/85 bg-slate-950/80 p-3 shadow-2xl backdrop-blur-md">
+      <aside
+        className={`pointer-events-auto absolute bottom-2 left-2 z-20 rounded-xl border border-slate-800/85 bg-slate-950/85 p-2.5 shadow-2xl backdrop-blur-md lg:bottom-3 lg:left-3 lg:w-[315px] lg:p-3 ${
+          drawerOpen
+            ? "hidden lg:block"
+            : "right-[124px] sm:right-auto sm:w-[315px]"
+        }`}
+      >
         <div className="flex items-start justify-between gap-2">
           <div>
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="flex items-center gap-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 sm:text-[10px]">
               <span>
                 {mode === "deterministic"
-                  ? "Deterministic Straight-Line"
-                  : "Stochastic Collision Risk"}
+                  ? "Deterministic Line"
+                  : "Stochastic Risk"}
               </span>
               {isSimulating && (
                 <Loader2 className="h-3 w-3 animate-spin text-cyan-400" />
               )}
             </div>
-            <div className="mt-0.5 flex items-baseline gap-2">
+            <div className="mt-0.5 flex items-baseline gap-1.5 sm:gap-2">
               <span
                 data-testid="risk-percentage"
-                className={`font-mono text-2xl font-bold tracking-tight ${riskColors.text}`}
+                className={`font-mono text-xl font-bold tracking-tight sm:text-2xl ${riskColors.text}`}
               >
                 {result ? `${(displayedRiskProb * 100).toFixed(1)}%` : "—"}
               </span>
               <span
-                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${riskColors.badge}`}
+                className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold sm:text-[10px] ${riskColors.badge}`}
               >
                 {!result
                   ? "COMPUTING"
@@ -2926,16 +2948,30 @@ export function SimForgeWorkbench() {
             </div>
           </div>
 
-          <div className="text-right font-mono text-[10px] text-slate-400">
-            <div>Worker</div>
-            <div className="text-cyan-300">
-              {result ? `${result.elapsedMs.toFixed(1)} ms` : "—"}
-            </div>
-            {workerRoundTripMs > 0 && (
-              <div className="text-[9px] text-slate-500">
-                RTT {workerRoundTripMs.toFixed(0)} ms
+          <div className="flex flex-col items-end gap-1">
+            <div className="text-right font-mono text-[9.5px] text-slate-400 sm:text-[10px]">
+              <div className="hidden lg:block">Worker</div>
+              <div className="text-cyan-300">
+                {result ? `${result.elapsedMs.toFixed(1)} ms` : "—"}
               </div>
-            )}
+              {workerRoundTripMs > 0 && (
+                <div className="hidden text-[9px] text-slate-500 lg:block">
+                  RTT {workerRoundTripMs.toFixed(0)} ms
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setHudExpanded((v) => !v)}
+              className="flex items-center gap-0.5 rounded-md border border-slate-700/80 bg-slate-900/80 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-300 lg:hidden"
+            >
+              <span>{hudExpanded ? "Hide" : "Details"}</span>
+              {hudExpanded ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronUp className="h-3 w-3" />
+              )}
+            </button>
           </div>
         </div>
 
@@ -2947,10 +2983,10 @@ export function SimForgeWorkbench() {
             <button
               type="button"
               onClick={() => setMode("stochastic")}
-              className="mt-2 flex w-full items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-left text-[11px] text-rose-200 transition hover:bg-rose-500/20"
+              className="mt-2 flex w-full items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-left text-[10.5px] text-rose-200 transition hover:bg-rose-500/20 sm:px-2.5 sm:py-1.5 sm:text-[11px]"
             >
               <span>
-                Hidden Stochastic Risk:{" "}
+                Hidden Risk:{" "}
                 <strong className="font-mono text-rose-300">
                   {(result.collisionProbTotal * 100).toFixed(1)}%
                 </strong>
@@ -2960,13 +2996,13 @@ export function SimForgeWorkbench() {
           )}
 
         {/* Compact geometry KPI grid */}
-        <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/60 p-2 font-mono text-[10px]">
+        <div className="mt-2 grid grid-cols-3 gap-1 rounded-lg border border-slate-800/80 bg-slate-900/60 p-1.5 font-mono text-[10px] sm:mt-2.5 sm:gap-1.5 sm:p-2">
           <div>
-            <div className="text-[9px] uppercase text-slate-400">
+            <div className="text-[8.5px] uppercase text-slate-400 sm:text-[9px]">
               {mode === "deterministic" ? "Det. Clear" : "P95 Dist"}
             </div>
             <div
-              className={`mt-0.5 text-xs font-semibold ${
+              className={`mt-0.5 text-[11px] font-semibold sm:text-xs ${
                 result &&
                 (mode === "deterministic"
                   ? result.deterministicMinClearanceMm
@@ -2979,19 +3015,23 @@ export function SimForgeWorkbench() {
                 ? `${(mode === "deterministic"
                     ? result.deterministicMinClearanceMm
                     : result.minDistanceP95Mm
-                  ).toFixed(2)} mm`
+                  ).toFixed(1)} mm`
                 : "—"}
             </div>
           </div>
           <div>
-            <div className="text-[9px] uppercase text-slate-400">Path Len</div>
-            <div className="mt-0.5 text-xs font-semibold text-slate-100">
+            <div className="text-[8.5px] uppercase text-slate-400 sm:text-[9px]">
+              Path Len
+            </div>
+            <div className="mt-0.5 text-[11px] font-semibold text-slate-100 sm:text-xs">
               {result ? `${result.pathLengthMm.toFixed(1)} mm` : "—"}
             </div>
           </div>
           <div>
-            <div className="text-[9px] uppercase text-slate-400">Factor</div>
-            <div className="mt-0.5 truncate text-[11px] font-semibold text-amber-300">
+            <div className="text-[8.5px] uppercase text-slate-400 sm:text-[9px]">
+              Factor
+            </div>
+            <div className="mt-0.5 truncate text-[10.5px] font-semibold text-amber-300 sm:text-[11px]">
               {result
                 ? FAILURE_FACTOR_LABELS[result.dominantFailureFactor]
                 : "—"}
@@ -2999,8 +3039,8 @@ export function SimForgeWorkbench() {
           </div>
         </div>
 
-        {/* Per-structure risk breakdown */}
-        <div className="mt-2.5">
+        {/* Per-structure risk breakdown (always open on desktop lg+, toggleable on mobile) */}
+        <div className={`mt-2.5 ${hudExpanded ? "block" : "hidden lg:block"}`}>
           <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
             <span className="font-medium uppercase tracking-wider">
               Per-Structure Breakdown
@@ -3043,14 +3083,33 @@ export function SimForgeWorkbench() {
         </div>
       </aside>
 
-      {/* RIGHT FLOATING COLLAPSIBLE DRAWER (~340px wide) */}
-      <div className="pointer-events-none absolute bottom-3 right-3 top-3 z-30 flex items-start gap-2">
-        {/* Collapse / Expand toggle button */}
+      {/* MOBILE FLOATING CONTROLS PILL (shown only on < lg when bottom sheet is collapsed) */}
+      {!drawerOpen && (
+        <button
+          type="button"
+          onClick={() => setDrawerOpen(true)}
+          aria-label="Open Controls Panel"
+          className="pointer-events-auto absolute bottom-2 right-2 z-30 flex min-h-[44px] items-center gap-1.5 rounded-xl border border-cyan-500/50 bg-slate-950/90 px-3 py-2 text-xs font-semibold text-cyan-200 shadow-2xl backdrop-blur-md transition active:scale-95 lg:hidden"
+        >
+          <SlidersHorizontal className="h-4 w-4 text-cyan-400" />
+          <span>Controls</span>
+        </button>
+      )}
+
+      {/* RIGHT FLOATING COLLAPSIBLE DRAWER (Desktop lg+) / BOTTOM SHEET (Mobile < lg) */}
+      <div
+        className={`pointer-events-none absolute z-30 flex items-start gap-2 ${
+          drawerOpen
+            ? "inset-x-2 bottom-2 top-auto max-h-[58dvh] lg:inset-x-auto lg:bottom-3 lg:right-3 lg:top-3 lg:max-h-none"
+            : "bottom-3 right-3 top-3 hidden lg:flex"
+        }`}
+      >
+        {/* Desktop Collapse / Expand toggle button */}
         <button
           type="button"
           onClick={() => setDrawerOpen((o) => !o)}
           title={drawerOpen ? "Collapse Control Drawer" : "Expand Control Drawer"}
-          className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-xl border border-slate-800/85 bg-slate-950/80 text-slate-200 shadow-lg backdrop-blur-md transition hover:border-cyan-500/50 hover:text-cyan-300"
+          className="pointer-events-auto hidden h-9 w-9 items-center justify-center rounded-xl border border-slate-800/85 bg-slate-950/80 text-slate-200 shadow-lg backdrop-blur-md transition hover:border-cyan-500/50 hover:text-cyan-300 lg:flex"
         >
           {drawerOpen ? (
             <ChevronRight className="h-4 w-4" />
@@ -3060,7 +3119,24 @@ export function SimForgeWorkbench() {
         </button>
 
         {drawerOpen && (
-          <aside className="pointer-events-auto flex max-h-full w-[404px] max-w-[calc(100vw-60px)] flex-col overflow-hidden rounded-xl border border-slate-800/85 bg-slate-950/82 shadow-2xl backdrop-blur-md">
+          <aside className="pointer-events-auto flex max-h-[58dvh] w-full flex-col overflow-hidden rounded-xl border border-slate-800/90 bg-slate-950/90 shadow-2xl backdrop-blur-md lg:max-h-full lg:w-[404px] lg:max-w-[calc(100vw-60px)] lg:bg-slate-950/82">
+            {/* Mobile Bottom Sheet Drag Handle + Close Bar */}
+            <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3 py-1.5 lg:hidden">
+              <div className="flex items-center gap-2 text-[11px] font-semibold text-slate-200">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-400" />
+                <span>SimForge Controls</span>
+              </div>
+              <div className="h-1 w-9 rounded-full bg-slate-700" />
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Close Controls Panel"
+                className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/80 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 active:scale-95"
+              >
+                <X className="h-3 w-3" />
+                <span>3D View</span>
+              </button>
+            </div>
             {/* Drawer Tab Header (6 crisp single-row stacked icon+label tabs) */}
             <div className="grid grid-cols-6 gap-0.5 border-b border-slate-800/90 bg-slate-900/50 p-1">
               <button
