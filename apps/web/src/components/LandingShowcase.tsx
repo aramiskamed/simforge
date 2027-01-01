@@ -37,7 +37,7 @@ const SHOWCASE_SLIDES: readonly [ShowcaseSlide, ...ShowcaseSlide[]] = [
     tab: "gemini",
     stageLabel: "Stage 1 · Gemini 3.5 Flash Closed Loop",
     title: "Vision + Function Calling Collapses Risk from 39.4% to 0.0%",
-    metricBadge: "39.4% → 0.0% Risk · P95 +6.1 mm",
+    metricBadge: "39.4% → 0.0% Risk · P95 +5.5–6.1 mm",
     summary:
       "Gemini 3.5 Flash compiles natural-language constraints, visually inspects the live 3D WebGL red collision cloud, proposes 4 clamped spherical corridors verified by a 10,000-ray Web Worker, and adversarially red-teams its own winner.",
     image: "/showcase/gemini_live_optimized_prod.png",
@@ -59,7 +59,7 @@ const SHOWCASE_SLIDES: readonly [ShowcaseSlide, ...ShowcaseSlide[]] = [
     tab: "biomech",
     stageLabel: "Stage 3 · Monro-Kellie Ghost Physics",
     title: "Visually Strip the Skull While Keeping Rigid Mechanical Walls",
-    metricBadge: "2.35× Sag Proof · 4.72 → 11.20 mm",
+    metricBadge: "2.41× Sag Proof · 4.12 → 9.94 mm",
     summary:
       "A 36-node XPBD Monro-Kellie solver lets you hide bone, falx, and tentorium visually while toggling their mechanical confinement ON vs. OFF across 6 surgical head orientations.",
     image: "/showcase/stage3_ghost_skull_parkbench.png",
@@ -258,7 +258,7 @@ export function LandingShowcase() {
               </div>
               <div className="rounded-xl border border-slate-800/90 bg-slate-950/75 p-3">
                 <div className="font-mono text-lg font-bold text-amber-300 sm:text-xl">
-                  2.35×
+                  2.41×
                 </div>
                 <div className="mt-0.5 text-[11px] text-slate-400">
                   Ghost Physics Sag Proof
@@ -405,16 +405,16 @@ export function LandingShowcase() {
                 </span>
               </div>
               <h3 className="mt-3 text-sm font-bold text-white group-hover:text-amber-200">
-                Test Monro-Kellie Skull Stripping (2.35× Sag)
+                Test Monro-Kellie Skull Stripping (2.41× Sag)
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
                 Select <strong className="text-slate-200">Park-Bench</strong>{" "}
                 tilt in Biomech. The skull stays hidden visually while its rigid
-                boundary holds midline shift to{" "}
-                <strong className="font-mono text-amber-200">4.72 mm</strong>—toggle{" "}
+                boundary holds mean parenchymal sag to{" "}
+                <strong className="font-mono text-amber-200">4.12 mm</strong>—toggle{" "}
                 <strong className="text-slate-200">Skull Physics OFF</strong> to
                 see unconstrained sag jump to{" "}
-                <strong className="font-mono text-rose-300">11.20 mm</strong>.
+                <strong className="font-mono text-rose-300">9.94 mm</strong>.
               </p>
             </Link>
 
@@ -551,7 +551,7 @@ export function LandingShowcase() {
               <p className="mt-1 leading-relaxed">
                 Hosted <code className="text-slate-300">gemini-3.5-flash</code>{" "}
                 routes enforce same-origin checks, per-IP rate limits, and a{" "}
-                <code className="text-slate-300">150-call / 24h</code> hosted
+                <code className="text-slate-300">500-call / 24h</code> hosted
                 cap, with instant fallback to an optional session-only BYOK key
                 inside the Gemini tab.
               </p>

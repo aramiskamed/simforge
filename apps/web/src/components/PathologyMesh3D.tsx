@@ -268,7 +268,6 @@ function TuberculumMeningiomaMesh({
         <Html
           position={[0, r + 6.5, 0]}
           center
-          distanceFactor={195}
           style={{ pointerEvents: "none" }}
         >
           <div className="whitespace-nowrap rounded border border-fuchsia-400/60 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-fuchsia-200 shadow-lg">
@@ -434,7 +433,6 @@ function IntraventricularTumorMesh({
         <Html
           position={[0, r + 6.5, 0]}
           center
-          distanceFactor={195}
           style={{ pointerEvents: "none" }}
         >
           <div className="whitespace-nowrap rounded border border-violet-400/60 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-violet-200 shadow-lg">
@@ -723,7 +721,6 @@ function AcomaAneurysmMesh({
             domeCenter.z,
           ]}
           center
-          distanceFactor={185}
           style={{ pointerEvents: "none" }}
         >
           <div className="whitespace-nowrap rounded border border-rose-400/60 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-rose-200 shadow-lg">
@@ -1070,7 +1067,6 @@ function MoyamoyaVasculopathyMesh({
         <Html
           position={[result.anchorSim3dMm[0], 11.5, result.anchorSim3dMm[2]]}
           center
-          distanceFactor={205}
           style={{ pointerEvents: "none" }}
         >
           <div className="whitespace-nowrap rounded border border-amber-400/60 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-200 shadow-lg">

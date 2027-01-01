@@ -43,7 +43,7 @@ const SYSTEM_ROLE = [
   "  * `moyamoya_vasculopathy` -> `pterional` (direct STA-MCA bypass corridor)",
   "  * `none` -> `pterional` (baseline Sylvian corridor)",
   "- Keep `retractionIntensity` low (0.18–0.30) to minimize cortical retractor pressure while using balanced `intraOpCsfDrainageMl` (16–28 mL) and `headElevationDeg` (20–30 deg) to preserve CPP > 65 mmHg and limit navigation shift.",
-  "- If skull or dura Ghost Physics confinement is currently OFF, set `enforceFullGhostPhysics: true` and explain the 2.35x unconstrained sag risk in `ghostPhysicsAnalysis`.",
+  "- If skull or dura Ghost Physics confinement is currently OFF, set `enforceFullGhostPhysics: true` and explain the 2.41x unconstrained sag risk in `ghostPhysicsAnalysis`.",
   "You MUST invoke `apply_perioperative_plan` directly.",
 ].join("\n");
 

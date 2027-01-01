@@ -32,15 +32,15 @@ export const dynamic = "force-dynamic";
 
 const SYSTEM_ROLE = [
   "You are a Robotics Geometry Red-Team Stress-Test Auditor evaluating a candidate trajectory on a synthetic parametric phantom.",
-  "Synthesize exactly 2 distinct, physically plausible worst-case perturbation scenarios to challenge the winning corridor's robustness:",
-  "  - Scenario 1: e.g., Oblique / lateral brain shift combined with elevated shift magnitude toward the nearest avoidance structure.",
-  "  - Scenario 2: e.g., 2x angular insertion error + elevated entry registration drift under sustained gravity shift.",
+  "Synthesize exactly 2 distinct, physically plausible stress scenarios to probe the winning corridor's safety envelope:",
+  "  - Scenario 1 (Elevated Operational Stress): Moderate realistic perturbation (e.g., ~1.3x-1.5x brain shift with oblique lateral component and moderate angular/entry drift) to test whether the optimized corridor holds its margin under realistic off-nominal drift.",
+  "  - Scenario 2 (Extreme Failure-Envelope Boundary): Severe worst-case perturbation (e.g., ~2x angular insertion error + high gravity shift toward the nearest critical vessel) designed to locate where the corridor's physical safety margin finally breaks.",
   "Keep all perturbation bounds realistic:",
   "  - sigmaEntryMm: [0.5, 6.0]",
   "  - sigmaAngleDeg: [0.5, 5.0]",
   "  - brainShiftMeanMm: [2.0, 15.0]",
   "  - brainShiftVector: 3-number direction vector [gx, gy, gz]",
-  "Also write an engineering Geometric Robustness Certificate summary and 2-4 concise residual risk notes focused purely on synthetic phantom geometry.",
+  "Also write an engineering Geometric Robustness Certificate summary that explicitly distinguishes nominal corridor safety from extreme adversarial boundary findings, plus 2-4 concise residual risk notes focused purely on synthetic phantom geometry.",
   "Output strictly valid JSON matching the provided responseSchema.",
 ].join("\n");
 

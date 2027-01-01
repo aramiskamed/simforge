@@ -432,7 +432,7 @@ describe("Gemini API Route Handlers (No Live Network)", () => {
     expect((await res.json()).code).toBe("RATE_LIMITED");
   });
 
-  it("enforces global hosted call cap (150/24h) while allowing session-only X-Gemini-Api-Key bypass", async () => {
+  it("enforces global hosted call cap (500/24h) while allowing session-only X-Gemini-Api-Key bypass", async () => {
     process.env.GEMINI_API_KEY = "AIzaSyHostedServerKey12345";
     for (let i = 0; i < DEFAULT_HOSTED_MAX_CALLS; i++) {
       geminiHostedQuotaLimiter.check(HOSTED_QUOTA_KEY);

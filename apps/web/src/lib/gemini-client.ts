@@ -301,7 +301,7 @@ export class SlidingWindowRateLimiter {
 }
 
 export const HOSTED_QUOTA_KEY = "__hosted_global__";
-export const DEFAULT_HOSTED_MAX_CALLS = 150;
+export const DEFAULT_HOSTED_MAX_CALLS = 500;
 
 function parseHostedMaxCalls(): number {
   const raw = Number(process.env.GEMINI_HOSTED_MAX_CALLS);
@@ -317,8 +317,8 @@ export const geminiRateLimiter = new SlidingWindowRateLimiter({
 });
 
 /**
- * Global cap on total hosted Gemini API calls per 24h window (~30-40 full judge evaluations).
- * Configurable via GEMINI_HOSTED_MAX_CALLS (default: 150). Visitors supplying their own
+ * Global cap on total hosted Gemini API calls per 24h window (~85-100 full judge evaluations).
+ * Configurable via GEMINI_HOSTED_MAX_CALLS (default: 500). Visitors supplying their own
  * session-only X-Gemini-Api-Key bypass this hosted quota cap cleanly.
  */
 export const geminiHostedQuotaLimiter = new SlidingWindowRateLimiter({

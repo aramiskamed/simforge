@@ -397,10 +397,9 @@ function AvoidanceStructureMesh({
       {showLabel && (
         <Html
           center
-          distanceFactor={210}
           style={{ pointerEvents: "none" }}
         >
-          <div className="whitespace-nowrap rounded border border-slate-700/70 bg-slate-950/85 px-1.5 py-0.5 font-mono text-[9px] text-slate-200 shadow-lg backdrop-blur-sm">
+          <div className="whitespace-nowrap rounded border border-slate-700/75 bg-slate-950/88 px-1.5 py-0.5 font-mono text-[9px] leading-tight text-slate-200 shadow-lg backdrop-blur-sm">
             {structure.name.replace(/^Synthetic\s+/i, "")}
             {collisionProb > 0.001 && (
               <span className="ml-1 font-semibold text-rose-400">
@@ -459,10 +458,9 @@ function TargetBeacon({
         <Html
           position={[0, radiusMm + 5, 0]}
           center
-          distanceFactor={210}
           style={{ pointerEvents: "none" }}
         >
-          <div className="whitespace-nowrap rounded border border-emerald-500/50 bg-emerald-950/90 px-1.5 py-0.5 font-mono text-[9px] font-medium text-emerald-200 shadow">
+          <div className="whitespace-nowrap rounded border border-emerald-500/50 bg-emerald-950/90 px-1.5 py-0.5 font-mono text-[9px] font-medium leading-tight text-emerald-200 shadow">
             {name}
           </div>
         </Html>
@@ -615,10 +613,9 @@ function NominalCorridor({
           <Html
             position={[0, 7, 0]}
             center
-            distanceFactor={210}
             style={{ pointerEvents: "none" }}
           >
-            <div className="whitespace-nowrap rounded border border-slate-600/80 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] text-slate-100">
+            <div className="whitespace-nowrap rounded border border-slate-600/80 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] leading-tight text-slate-100">
               Entry Port
             </div>
           </Html>
@@ -932,10 +929,9 @@ function BiomechOverlay3D({
             GRAVITY_ARROW_ORIGIN[2],
           ]}
           center
-          distanceFactor={230}
           style={{ pointerEvents: "none" }}
         >
-          <div className="whitespace-nowrap rounded border border-amber-400/50 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-200 shadow-lg">
+          <div className="whitespace-nowrap rounded border border-amber-400/50 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold leading-tight text-amber-200 shadow-lg">
             g [{biomechResult.gravityVector.map((v) => v.toFixed(1)).join(", ")}]
           </div>
         </Html>
@@ -1286,15 +1282,22 @@ export const NeuroViewport3D = forwardRef<
 
         {/* Parametric Avoidance Structures (or label-only markers when MNI atlas is solo) */}
         {(showParametric || showLabels) &&
-          phantom.structures.map((structure) => (
-            <AvoidanceStructureMesh
-              key={structure.id}
-              structure={structure}
-              collisionProb={result?.collisionProbByStructure[structure.id] ?? 0}
-              showLabel={showLabels}
-              showGeometry={showParametric}
-            />
-          ))}
+          phantom.structures.map((structure) => {
+            const structProb = result?.collisionProbByStructure[structure.id] ?? 0;
+            const isCloseUpPreset =
+              cameraPreset === "approach" || cameraPreset === "lesion";
+            const showStructLabel =
+              showLabels && (!isCloseUpPreset || structProb > 0.005);
+            return (
+              <AvoidanceStructureMesh
+                key={structure.id}
+                structure={structure}
+                collisionProb={structProb}
+                showLabel={showStructLabel}
+                showGeometry={showParametric}
+              />
+            );
+          })}
 
         {/* Deep Synthetic Target Sphere */}
         <TargetBeacon

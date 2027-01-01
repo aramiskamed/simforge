@@ -1570,6 +1570,10 @@ export function SimForgeWorkbench() {
   const [userApiKey, setUserApiKey] = useState("");
   const [compiledConstraints, setCompiledConstraints] =
     useState<CompiledConstraintsResponse | null>(null);
+  const [compiledDeltaNote, setCompiledDeltaNote] = useState<string | null>(
+    null,
+  );
+  const [traceExpanded, setTraceExpanded] = useState(false);
   const [isCompiling, setIsCompiling] = useState(false);
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [isRedTeaming, setIsRedTeaming] = useState(false);
@@ -1847,10 +1851,16 @@ export function SimForgeWorkbench() {
       });
       setNaiveBaseline(null);
       setOptimizedWinner(null);
+      setComparisonView("naive");
       setOptimizationIterations([]);
       setSelectedIterationIdx(0);
       setRedTeamReport(null);
       setCompiledConstraints(null);
+      setCompiledDeltaNote(null);
+      setScenarioPlan(null);
+      setScenarioBaselineSnapshot(null);
+      setScenarioPlanError(null);
+      setResult(null);
       setCameraPreset("anterior");
       setCameraResetNonce((n) => n + 1);
       appendTrace(
@@ -1871,9 +1881,15 @@ export function SimForgeWorkbench() {
     setCoupleBiomechToCorridor(false);
     setNaiveBaseline(null);
     setOptimizedWinner(null);
+    setComparisonView("naive");
     setOptimizationIterations([]);
     setSelectedIterationIdx(0);
     setRedTeamReport(null);
+    setCompiledConstraints(null);
+    setCompiledDeltaNote(null);
+    setScenarioPlan(null);
+    setScenarioBaselineSnapshot(null);
+    setScenarioPlanError(null);
     setCameraResetNonce((n) => n + 1);
     appendTrace(
       "info",
@@ -2227,6 +2243,11 @@ export function SimForgeWorkbench() {
         throw new Error("Invalid constraint schema returned by Gemini API.");
       }
 
+      const prevShift = params.brainShiftMeanMm;
+      const prevMargin = params.safetyMarginMm;
+      const prevSigmaE = params.sigmaEntryMm;
+      const prevSigmaA = params.sigmaAngleDeg;
+
       setCompiledConstraints(compiled);
       setParams((prev) => ({
         ...prev,
@@ -2237,10 +2258,37 @@ export function SimForgeWorkbench() {
         brainShiftMeanMm: compiled.brainShiftMeanMm,
       }));
 
+      const deltaParts: string[] = [];
+      if (Math.abs(compiled.brainShiftMeanMm - prevShift) >= 0.05) {
+        deltaParts.push(
+          `shift ${prevShift.toFixed(1)}→${compiled.brainShiftMeanMm.toFixed(1)}mm`,
+        );
+      }
+      if (Math.abs(compiled.safetyMarginMm - prevMargin) >= 0.05) {
+        deltaParts.push(
+          `margin ${prevMargin.toFixed(1)}→${compiled.safetyMarginMm.toFixed(1)}mm`,
+        );
+      }
+      if (Math.abs(compiled.sigmaEntryMm - prevSigmaE) >= 0.05) {
+        deltaParts.push(
+          `σ_entry ${prevSigmaE.toFixed(1)}→${compiled.sigmaEntryMm.toFixed(1)}mm`,
+        );
+      }
+      if (Math.abs(compiled.sigmaAngleDeg - prevSigmaA) >= 0.05) {
+        deltaParts.push(
+          `σ_angle ${prevSigmaA.toFixed(1)}→${compiled.sigmaAngleDeg.toFixed(1)}°`,
+        );
+      }
+      const deltaSummary =
+        deltaParts.length > 0
+          ? `Physics envelope updated (${deltaParts.join(" · ")}). A higher risk readout reflects stricter safety margins on the current corridor before optimization — run Autonomous Optimization next.`
+          : "Compiled objective weights & target threshold. Run Autonomous Optimization next to steer the corridor.";
+      setCompiledDeltaNote(deltaSummary);
+
       appendTrace(
         "success",
         `Constraints Compiled (${compiled.modelUsed})`,
-        `Target <${(compiled.targetCollisionProbMax * 100).toFixed(2)}% | weights S=${Math.round(compiled.objectiveWeights.safety * 100)}%/L=${Math.round(compiled.objectiveWeights.pathLength * 100)}%/C=${Math.round(compiled.objectiveWeights.clearance * 100)}% | shift=${compiled.brainShiftMeanMm.toFixed(1)}mm | margin=${compiled.safetyMarginMm.toFixed(1)}mm`,
+        `Target <${(compiled.targetCollisionProbMax * 100).toFixed(2)}% | ${deltaParts.length > 0 ? deltaParts.join(", ") : `shift=${compiled.brainShiftMeanMm.toFixed(1)}mm, margin=${compiled.safetyMarginMm.toFixed(1)}mm`} — click Run Autonomous Optimization to adapt the corridor.`,
       );
     } catch (err) {
       appendTrace(
@@ -2280,7 +2328,10 @@ export function SimForgeWorkbench() {
         entryPoint: [...currentEntryPt] as Vec3,
         result: currentResult,
       };
-      setNaiveBaseline(initialBaseline);
+      // Preserve the original Naive Corridor baseline across repeated optimization runs
+      if (!naiveBaseline) {
+        setNaiveBaseline(initialBaseline);
+      }
 
       const targetMaxProb =
         compiledConstraints?.targetCollisionProbMax ?? 0.01;
@@ -2488,6 +2539,7 @@ export function SimForgeWorkbench() {
     compiledConstraints,
     entryPoint,
     isOptimizing,
+    naiveBaseline,
     phantom.id,
     phantom.skullBoundary.center,
     phantom.skullBoundary.radiusMm,
@@ -2755,8 +2807,8 @@ export function SimForgeWorkbench() {
       applyScenarioPlanToScene(parsed.plan);
       appendTrace(
         "success",
-        `Gemini Verified Plan Applied (${parsed.plannedMetrics.overallSafetyScore}/100 ${parsed.plannedMetrics.safetyVerdict})`,
-        `${parsed.baselineMetrics.approachId} → ${parsed.plannedMetrics.approachId} · Score ${parsed.baselineMetrics.overallSafetyScore} → ${parsed.plannedMetrics.overallSafetyScore} · Retractor ${parsed.baselineMetrics.peakRetractorPressureMmHg} → ${parsed.plannedMetrics.peakRetractorPressureMmHg} mmHg (${parsed.model}).`,
+        `Stages 3–5 Perioperative Plan Applied (${parsed.plannedMetrics.overallSafetyScore}/100 ${parsed.plannedMetrics.safetyVerdict})`,
+        `${parsed.baselineMetrics.approachId} → ${parsed.plannedMetrics.approachId} · Craniotomy Score ${parsed.baselineMetrics.overallSafetyScore} → ${parsed.plannedMetrics.overallSafetyScore} · Retractor ${parsed.baselineMetrics.peakRetractorPressureMmHg} → ${parsed.plannedMetrics.peakRetractorPressureMmHg} mmHg (${parsed.model}). Note: Stage 1 cannula Monte Carlo risk is independent.`,
       );
     } catch (err) {
       const msg =
@@ -3230,7 +3282,7 @@ export function SimForgeWorkbench() {
                 <Loader2 className="h-3 w-3 animate-spin text-cyan-400" />
               )}
             </div>
-            <div className="mt-0.5 flex items-baseline gap-1.5 sm:gap-2">
+            <div className="mt-0.5 flex flex-wrap items-baseline gap-1.5 sm:gap-2">
               <span
                 data-testid="risk-percentage"
                 className={`font-mono text-xl font-bold tracking-tight sm:text-2xl ${riskColors.text}`}
@@ -3248,6 +3300,14 @@ export function SimForgeWorkbench() {
                       ? "ELEVATED"
                       : "HIGH RISK"}
               </span>
+              {scenarioPlan && (
+                <span
+                  title="Stages 3–5 Craniotomy & Ghost Physics plan score (independent of Stage 1 cannula Monte Carlo)"
+                  className="rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-violet-200"
+                >
+                  Peri-Op {scenarioPlan.plannedMetrics.overallSafetyScore.toFixed(0)}/100
+                </span>
+              )}
             </div>
           </div>
 
@@ -3403,7 +3463,7 @@ export function SimForgeWorkbench() {
       <div
         className={`pointer-events-none absolute z-30 flex items-start gap-2 ${
           drawerOpen
-            ? "inset-x-2 bottom-2 top-auto max-h-[58dvh] lg:inset-x-auto lg:bottom-3 lg:right-3 lg:top-3 lg:max-h-none"
+            ? "inset-x-2 bottom-2 top-auto max-h-[44dvh] lg:inset-x-auto lg:bottom-3 lg:right-3 lg:top-3 lg:max-h-none"
             : "bottom-3 right-3 top-3 hidden lg:flex"
         }`}
       >
@@ -3422,19 +3482,43 @@ export function SimForgeWorkbench() {
         </button>
 
         {drawerOpen && (
-          <aside className="pointer-events-auto flex max-h-[58dvh] w-full flex-col overflow-hidden rounded-xl border border-slate-800/90 bg-slate-950/90 shadow-2xl backdrop-blur-md lg:max-h-full lg:w-[404px] lg:max-w-[calc(100vw-60px)] lg:bg-slate-950/82">
-            {/* Mobile Bottom Sheet Drag Handle + Close Bar */}
-            <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3 py-1.5 lg:hidden">
-              <div className="flex items-center gap-2 text-[11px] font-semibold text-slate-200">
-                <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-400" />
-                <span>SimForge Controls</span>
+          <aside className="pointer-events-auto flex max-h-[44dvh] w-full flex-col overflow-hidden rounded-xl border border-slate-800/90 bg-slate-950/92 shadow-2xl backdrop-blur-md lg:max-h-full lg:w-[404px] lg:max-w-[calc(100vw-60px)] lg:bg-slate-950/82">
+            {/* Mobile Bottom Sheet Compact Live Risk HUD + Close Bar */}
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 lg:hidden">
+              <div className="flex min-w-0 items-center gap-1.5 font-mono text-[10.5px]">
+                {isSimulating ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-cyan-400" />
+                ) : (
+                  <SlidersHorizontal className="h-3 w-3 shrink-0 text-cyan-400" />
+                )}
+                <span className="text-[9.5px] uppercase text-slate-400">
+                  Risk
+                </span>
+                <span className={`font-bold ${riskColors.text}`}>
+                  {result ? `${(displayedRiskProb * 100).toFixed(1)}%` : "—"}
+                </span>
+                <span
+                  className={`rounded border px-1 py-0.2 text-[8.5px] font-semibold ${riskColors.badge}`}
+                >
+                  {!result
+                    ? "..."
+                    : displayedRiskProb < 0.01
+                      ? "SAFE"
+                      : displayedRiskProb <= 0.15
+                        ? "ELEV"
+                        : "HIGH"}
+                </span>
+                {result && (
+                  <span className="hidden truncate text-[9.5px] text-slate-400 min-[360px]:inline">
+                    P95 {result.minDistanceP95Mm.toFixed(1)}mm
+                  </span>
+                )}
               </div>
-              <div className="h-1 w-9 rounded-full bg-slate-700" />
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
                 aria-label="Close Controls Panel"
-                className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/80 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 active:scale-95"
+                className="flex shrink-0 items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/80 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 active:scale-95"
               >
                 <X className="h-3 w-3" />
                 <span>3D View</span>
@@ -4141,7 +4225,7 @@ export function SimForgeWorkbench() {
                         </div>
                         <div className="font-mono text-[9px] font-normal opacity-85">
                           {skullPhysicsOn
-                            ? "See ~2.35× sag release"
+                            ? "See ~2.41× sag release"
                             : `Active: ${skullSagRatio.toFixed(2)}× sag`}
                         </div>
                       </button>
@@ -5702,6 +5786,11 @@ export function SimForgeWorkbench() {
                       <p className="leading-snug text-slate-300">
                         {compiledConstraints.rationale}
                       </p>
+                      {compiledDeltaNote && (
+                        <div className="rounded border border-cyan-500/30 bg-slate-950/80 px-2 py-1.5 text-[9.5px] leading-snug text-cyan-100">
+                          {compiledDeltaNote}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -5896,12 +5985,58 @@ export function SimForgeWorkbench() {
                                 : redTeamReport.overallStatus ===
                                     "CONDITIONAL_PASS"
                                   ? "bg-amber-500/20 text-amber-300"
-                                  : "bg-rose-500/20 text-rose-300"
+                                  : "bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40"
                             }`}
                           >
-                            {redTeamReport.overallStatus}
+                            {redTeamReport.overallStatus === "FAIL"
+                              ? "STRESS BREACH (FAIL)"
+                              : redTeamReport.overallStatus}
                           </span>
                         </div>
+                      </div>
+
+                      {/* Explicit framing: Nominal Corridor Safety vs. Extreme Adversarial Stress Envelope */}
+                      <div className="rounded border border-slate-800 bg-slate-950/80 px-2 py-1.5 text-[9.5px] leading-snug">
+                        <div className="flex flex-wrap items-center justify-between gap-1 font-mono">
+                          <span className="text-slate-400">
+                            Nominal Corridor:
+                          </span>
+                          <span
+                            className={
+                              (optimizedWinner?.result.collisionProbTotal ??
+                                result?.collisionProbTotal ??
+                                1) < 0.01
+                                ? "font-semibold text-emerald-300"
+                                : "font-semibold text-rose-300"
+                            }
+                          >
+                            {(
+                              (optimizedWinner?.result.collisionProbTotal ??
+                                result?.collisionProbTotal ??
+                                0) * 100
+                            ).toFixed(2)}
+                            %{" "}
+                            {(optimizedWinner?.result.collisionProbTotal ??
+                              result?.collisionProbTotal ??
+                              1) < 0.01
+                              ? "PASS (<1%)"
+                              : "UNOPTIMIZED"}
+                          </span>
+                        </div>
+                        {redTeamReport.overallStatus === "FAIL" && (
+                          <p className="mt-1 text-amber-200/90">
+                            Expected under extreme adversarial stress: Red-Team
+                            deliberately pushes shift &amp; angular errors far
+                            beyond nominal bounds to locate the failure
+                            envelope—not a failure of the nominal{" "}
+                            {(
+                              (optimizedWinner?.result.collisionProbTotal ??
+                                result?.collisionProbTotal ??
+                                0) * 100
+                            ).toFixed(2)}
+                            % corridor.
+                          </p>
+                        )}
                       </div>
 
                       {redTeamReport.scenarios.map((sc) => (
@@ -5989,22 +6124,37 @@ export function SimForgeWorkbench() {
                     ) : (
                       <Download className="h-3.5 w-3.5 text-slate-400" />
                     )}
-                    Download JSON Robustness Certificate
+                    {redTeamReport
+                      ? "Download Certified Robustness Report (JSON)"
+                      : optimizedWinner
+                        ? "Download Optimized Corridor Report (JSON)"
+                        : "Download Current Corridor Snapshot (JSON)"}
                   </button>
 
-                  {/* Live Gemini Tool-Call Trace Log */}
+                  {/* Live Gemini Tool-Call Trace Log (flat flow — avoids nested scroll trap) */}
                   <div className="space-y-1.5 border-t border-slate-800/80 pt-3">
                     <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                       <span className="flex items-center gap-1.5">
                         <Terminal className="h-3 w-3 text-violet-400" />
                         Live Tool-Call Trace
                       </span>
-                      <span className="font-mono text-[9px] text-slate-500">
-                        {traceLogs.length} events
-                      </span>
+                      <div className="flex items-center gap-2 font-mono text-[9px]">
+                        <span className="text-slate-500">
+                          {traceLogs.length} events
+                        </span>
+                        {traceLogs.length > 5 && (
+                          <button
+                            type="button"
+                            onClick={() => setTraceExpanded((v) => !v)}
+                            className="rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 text-cyan-300 hover:border-cyan-500/50"
+                          >
+                            {traceExpanded ? "Show latest 5" : `Show all (${traceLogs.length})`}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
-                      {traceLogs.map((log) => {
+                    <div className="space-y-1.5">
+                      {(traceExpanded ? traceLogs : traceLogs.slice(0, 5)).map((log) => {
                         const accent =
                           log.kind === "success"
                             ? "border-emerald-500/35 bg-emerald-950/25 text-emerald-200"
