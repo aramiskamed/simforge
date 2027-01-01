@@ -202,12 +202,15 @@ export async function POST(request: Request): Promise<NextResponse> {
         (s) => s.stressTest?.collisionProbTotal ?? 1,
       );
       const maxProb = Math.max(...probs);
-      if (
-        body.baselineTelemetry.collisionProbTotal < 0.01 &&
-        maxProb < RED_TEAM_PASS_THRESHOLD
-      ) {
+      const anyPassedStress = probs.some((p) => p < RED_TEAM_PASS_THRESHOLD);
+      const nominalSafe = body.baselineTelemetry.collisionProbTotal < 0.01;
+      if (nominalSafe && maxProb < RED_TEAM_PASS_THRESHOLD) {
         overallStatus = "PASS";
-      } else if (maxProb < RED_TEAM_CONDITIONAL_THRESHOLD) {
+      } else if (
+        nominalSafe &&
+        (maxProb < RED_TEAM_CONDITIONAL_THRESHOLD ||
+          (anyPassedStress && maxProb < 0.35))
+      ) {
         overallStatus = "CONDITIONAL_PASS";
       } else {
         overallStatus = "FAIL";

@@ -1860,6 +1860,10 @@ export function SimForgeWorkbench() {
       setScenarioPlan(null);
       setScenarioBaselineSnapshot(null);
       setScenarioPlanError(null);
+      setHeadPitchDeg(0);
+      setHeadRollDeg(0);
+      setBiomechPhysicsMask(BIOMECH_PHYS_ALL);
+      setShowSurgeryOverlay(false);
       setResult(null);
       setCameraPreset("anterior");
       setCameraResetNonce((n) => n + 1);
@@ -1890,6 +1894,10 @@ export function SimForgeWorkbench() {
     setScenarioPlan(null);
     setScenarioBaselineSnapshot(null);
     setScenarioPlanError(null);
+    setHeadPitchDeg(0);
+    setHeadRollDeg(0);
+    setBiomechPhysicsMask(BIOMECH_PHYS_ALL);
+    setShowSurgeryOverlay(false);
     setCameraResetNonce((n) => n + 1);
     appendTrace(
       "info",
@@ -6058,7 +6066,10 @@ export function SimForgeWorkbench() {
                               {(sc.stressTest.collisionProbTotal * 100).toFixed(
                                 2,
                               )}
-                              % {sc.stressTest.passed ? "PASS" : "FAIL"}
+                              %{" "}
+                              {sc.stressTest.passed
+                                ? "PASS (<5% stress)"
+                                : "BREACH (>5% stress)"}
                             </span>
                           </div>
                           <p className="leading-snug text-slate-400">

@@ -278,21 +278,21 @@ export function LandingShowcase() {
           {/* Interactive 5-Stage Visual Preview Card */}
           <div className="lg:col-span-6">
             <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-950/85 shadow-2xl shadow-cyan-950/30 backdrop-blur-md">
-              <div className="relative aspect-[16/10] w-full overflow-hidden border-b border-slate-800 bg-[#050914]">
+              <div className="relative aspect-video w-full overflow-hidden border-b border-slate-800 bg-[#050914]">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={activeSlide.image}
                   alt={activeSlide.title}
-                  className="h-full w-full object-cover object-center transition-all duration-300"
+                  className="h-full w-full object-contain object-center transition-all duration-300"
                 />
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-slate-950 via-slate-950/50 to-transparent" />
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-slate-950 via-slate-950/45 to-transparent" />
                 <div className="absolute left-3 top-3 flex flex-wrap items-center gap-1.5">
                   <span
-                    className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold backdrop-blur-md ${activeSlide.accent}`}
+                    className={`rounded-full border px-2.5 py-0.5 font-mono text-[10.5px] font-semibold backdrop-blur-md ${activeSlide.accent}`}
                   >
                     {activeSlide.stageLabel}
                   </span>
-                  <span className="rounded-full border border-slate-700/80 bg-slate-950/80 px-2.5 py-0.5 font-mono text-[10px] text-slate-200 backdrop-blur-md">
+                  <span className="rounded-full border border-slate-700/90 bg-slate-950/95 px-2.5 py-0.5 font-sans text-[11px] font-semibold tracking-tight text-slate-100 shadow-lg backdrop-blur-md">
                     {activeSlide.metricBadge}
                   </span>
                 </div>

@@ -298,11 +298,13 @@ function AvoidanceStructureMesh({
   collisionProb,
   showLabel,
   showGeometry = true,
+  labelOffsetY = 0,
 }: {
   structure: AvoidanceStructure;
   collisionProb: number;
   showLabel: boolean;
   showGeometry?: boolean;
+  labelOffsetY?: number;
 }) {
   const baseColor = CATEGORY_COLORS[structure.category] ?? structure.color;
   const isImpacted = collisionProb > 0.01;
@@ -396,6 +398,7 @@ function AvoidanceStructureMesh({
 
       {showLabel && (
         <Html
+          position={[0, labelOffsetY, 0]}
           center
           style={{ pointerEvents: "none" }}
         >
@@ -1282,7 +1285,7 @@ export const NeuroViewport3D = forwardRef<
 
         {/* Parametric Avoidance Structures (or label-only markers when MNI atlas is solo) */}
         {(showParametric || showLabels) &&
-          phantom.structures.map((structure) => {
+          phantom.structures.map((structure, sIdx) => {
             const structProb = result?.collisionProbByStructure[structure.id] ?? 0;
             const isCloseUpPreset =
               cameraPreset === "approach" ||
@@ -1290,6 +1293,7 @@ export const NeuroViewport3D = forwardRef<
               cameraPreset === "corridor";
             const showStructLabel =
               showLabels && (!isCloseUpPreset || structProb > 0.005);
+            const labelOffsetY = ((sIdx % 3) - 1) * 5.5;
             return (
               <AvoidanceStructureMesh
                 key={structure.id}
@@ -1297,6 +1301,7 @@ export const NeuroViewport3D = forwardRef<
                 collisionProb={structProb}
                 showLabel={showStructLabel}
                 showGeometry={showParametric}
+                labelOffsetY={labelOffsetY}
               />
             );
           })}
