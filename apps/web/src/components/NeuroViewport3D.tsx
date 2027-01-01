@@ -177,9 +177,9 @@ function computeCameraPose(
       const mid = entryVec.clone().lerp(targetVec, 0.48);
       const offset = corridorDir
         .clone()
-        .multiplyScalar(150)
-        .add(sideAxis.multiplyScalar(86 * lateralSign))
-        .add(new THREE.Vector3(0, 32, 0));
+        .multiplyScalar(205)
+        .add(sideAxis.multiplyScalar(105 * lateralSign))
+        .add(new THREE.Vector3(0, 36, 0));
       return {
         position: mid.clone().add(offset),
         target: mid,

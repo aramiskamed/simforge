@@ -1047,7 +1047,7 @@ const QUICK_PROMPTS = [
 ];
 
 const FAILURE_FACTOR_LABELS: Record<FailureFactor, string> = {
-  brain_shift: "Gravity Brain Shift",
+  brain_shift: "Brain Shift",
   entry_registration: "Entry Registration",
   angular_error: "Angular Deflection",
   nominal_geometry: "Nominal Geometry",
